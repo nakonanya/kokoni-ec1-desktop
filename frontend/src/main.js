@@ -1,11 +1,20 @@
 import './style.css';
 
 const API_DEFAULT = 'http://127.0.0.1:18080';
+const GCODE_DIR_DEFAULT = '/mnt/c/Users/ny/Documents/3D_printer/gcode';
 
 let apiBase = localStorage.getItem('kokoni_api_base') || API_DEFAULT;
+const savedDefaultDir = localStorage.getItem('kokoni_gcode_default_dir');
+let defaultGcodeDir = savedDefaultDir !== null ? savedDefaultDir : GCODE_DIR_DEFAULT;
+let lastGcodeDir = localStorage.getItem('kokoni_gcode_last_dir') || '';
 let selectedFile = null;
+let selectedFilePath = '';
+let selectedFileName = '';
 let filamentHot = false;
 let currentJobState = 'unknown';
+let isOnline = false;
+let uartConnected = false;
+let isBusy = false;
 
 document.querySelector('#app').innerHTML = `
   <main class="app">
@@ -34,8 +43,13 @@ document.querySelector('#app').innerHTML = `
 
     <section class="card">
       <h2>G-code Upload</h2>
-      <input id="fileInput" type="file" accept=".gcode" />
+      <input id="fileInput" type="file" accept=".gcode" hidden />
+      <div id="dropZone" class="drop-zone">
+        <div id="dropZoneText" class="drop-zone-text">Drag &amp; drop a <code>.gcode</code> file here, or click to select</div>
+        <div id="dropZoneSub" class="drop-zone-sub"></div>
+      </div>
       <div class="row">
+        <button id="chooseFile">Choose File</button>
         <button id="upload">Upload</button>
       </div>
       <div id="uploadResult" class="message"></div>
@@ -107,6 +121,16 @@ document.querySelector('#app').innerHTML = `
       </details>
 
       <details>
+        <summary>G-code Folder</summary>
+        <div class="row agent-url-row">
+          <input id="gcodeDirInput" class="input" placeholder="Leave empty to remember last opened folder" value="${defaultGcodeDir}" />
+          <button id="browseGcodeDir">Browse</button>
+          <button id="saveGcodeDir">Save</button>
+        </div>
+        <div id="gcodeDirStatus" class="message small-message"></div>
+      </details>
+
+      <details>
         <summary>Agent URL</summary>
         <div class="row agent-url-row">
           <input id="apiBase" class="input" value="${apiBase}" />
@@ -129,21 +153,32 @@ function pretty(value) {
 }
 
 async function request(path, options = {}) {
-  const res = await fetch(endpoint(path), options);
-  const text = await res.text();
+  const { timeoutMs = 8000, ...fetchOptions } = options;
+  const controller = new AbortController();
+  const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
 
-  let body = text;
   try {
-    body = JSON.parse(text);
-  } catch (_) {
-    // keep plain text
-  }
+    const res = await fetch(endpoint(path), {
+      ...fetchOptions,
+      signal: controller.signal,
+    });
+    const text = await res.text();
 
-  if (!res.ok) {
-    throw new Error(typeof body === 'string' ? body : pretty(body));
-  }
+    let body = text;
+    try {
+      body = JSON.parse(text);
+    } catch (_) {
+      // keep plain text
+    }
 
-  return body;
+    if (!res.ok) {
+      throw new Error(typeof body === 'string' ? body : pretty(body));
+    }
+
+    return body;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function setConn(ok, text) {
@@ -152,49 +187,12 @@ function setConn(ok, text) {
   pill.className = ok ? 'status-pill ok' : 'status-pill ng';
 }
 
-
-function fmtSeconds(sec) {
-  if (!sec || sec <= 0) return '-';
-  const m = Math.floor(sec / 60);
-  const s = sec % 60;
-  if (m >= 60) {
-    const h = Math.floor(m / 60);
-    const mm = m % 60;
-    return `${h}h ${mm}m`;
-  }
-  return `${m}m ${s}s`;
+function isJobActiveState(state) {
+  return state === 'printing' || state === 'paused' || state === 'pausing';
 }
-
-function fmtNum(value, digits = 2) {
-  if (value === null || value === undefined || Number.isNaN(Number(value))) return '-';
-  return Number(value).toFixed(digits);
-}
-
-
-function renderStatus(status) {
-  const uart = status.uart_connected ? 'connected' : 'disconnected';
-  const printer = status.printer || 'unknown';
-
-  return `
-    <div class="summary-grid">
-      <div><span>Agent</span><strong>${escapeHtml(status.agent || '-')}</strong></div>
-      <div><span>State</span><strong>${escapeHtml(status.state || '-')}</strong></div>
-      <div><span>Printer</span><strong>${escapeHtml(printer)}</strong></div>
-      <div><span>UART</span><strong>${escapeHtml(uart)}</strong></div>
-
-      <div><span>Uptime</span><strong>${fmtSeconds(status.uptime_sec || 0)}</strong></div>
-    </div>
-
-    <div class="last-command">
-      <span>Last MCU line</span>
-      <code>${escapeHtml(status.last_mcu_line || '-')}</code>
-    </div>
-  `;
-}
-
 
 function updateJobButtons(job) {
-  const state = job?.state || 'unknown';
+  const state = job?.state || currentJobState || 'unknown';
 
   const start = $('start');
   const pause = $('pause');
@@ -205,6 +203,10 @@ function updateJobButtons(job) {
   pause.disabled = true;
   resume.disabled = true;
   cancel.disabled = true;
+
+  if (!isOnline || !uartConnected || isBusy) {
+    return;
+  }
 
   if (['uploaded', 'done', 'cancelled', 'error', 'interrupted'].includes(state)) {
     start.disabled = false;
@@ -219,6 +221,52 @@ function updateJobButtons(job) {
     resume.disabled = false;
     cancel.disabled = false;
   }
+
+  if (state === 'pausing') {
+    cancel.disabled = false;
+  }
+}
+
+function updateUploadButtons() {
+  const chooseDisabled = isJobActiveState(currentJobState) || isBusy;
+  const hasSelection = Boolean(selectedFile) || Boolean(selectedFilePath);
+  const uploadDisabled = !isOnline || chooseDisabled || !hasSelection;
+
+  const fileInput = $('fileInput');
+  const chooseFile = $('chooseFile');
+  const upload = $('upload');
+  const dropZone = $('dropZone');
+
+  if (fileInput) fileInput.disabled = chooseDisabled;
+  if (chooseFile) chooseFile.disabled = chooseDisabled;
+  if (upload) upload.disabled = uploadDisabled;
+  if (dropZone) {
+    dropZone.classList.toggle('disabled', chooseDisabled);
+  }
+}
+
+function updatePrinterButtons() {
+  const active = isJobActiveState(currentJobState);
+  const initUart = $('initUart');
+  const lightOn = $('lightOn');
+  const lightOff = $('lightOff');
+
+  if (initUart) initUart.disabled = !isOnline || active || isBusy;
+  if (lightOn) lightOn.disabled = !isOnline || !uartConnected || isBusy;
+  if (lightOff) lightOff.disabled = !isOnline || !uartConnected || isBusy;
+}
+
+function updateAllButtons(job) {
+  updateJobButtons(job);
+  updateUploadButtons();
+  updateFilamentButtons();
+  updateLevelingButtons();
+  updatePrinterButtons();
+}
+
+function setBusy(busy) {
+  isBusy = busy;
+  updateAllButtons({ state: currentJobState });
 }
 
 function renderJob(job) {
@@ -254,17 +302,6 @@ function renderJob(job) {
       <span>${job.current_line || 0} / ${job.total_lines || 0} lines</span>
     </div>
 
-    <div class="summary-grid">
-
-
-
-
-
-
-
-
-    </div>
-
     ${warningHtml}
   `;
 }
@@ -283,18 +320,37 @@ async function refresh() {
     const status = await request('/api/status');
     const job = await request('/api/job');
 
+    isOnline = true;
+    uartConnected = status?.uart_connected !== false;
+    currentJobState = job?.state || 'unknown';
+
+    if (!uartConnected || isJobActiveState(currentJobState)) {
+      filamentHot = false;
+    }
+
     $('statusBox').textContent = pretty(status);
     $('jobBox').textContent = pretty(job);
     $('jobHuman').innerHTML = renderJob(job);
-    updateJobButtons(job);
-    setConn(true, 'connected');
+    updateAllButtons(job);
+
+    if (uartConnected) {
+      setConn(true, 'connected');
+    } else {
+      setConn(false, 'uart disconnected');
+    }
 
     return { status, job };
   } catch (err) {
+    isOnline = false;
+    uartConnected = false;
+    currentJobState = 'unknown';
+    filamentHot = false;
+
     $('statusBox').textContent = String(err.message || err);
     $('jobBox').textContent = 'unavailable';
     $('jobHuman').textContent = 'unavailable';
-    updateJobButtons({ state: 'unknown' });
+    updateDropZoneDisplay();
+updateAllButtons({ state: 'unknown' });
     setConn(false, 'offline');
     return null;
   }
@@ -304,8 +360,11 @@ async function reloadLogs() {
   try {
     const text = await request('/api/logs?lines=30');
     const logBox = $('logBox');
+    const wasAtBottom = logBox.scrollHeight - logBox.scrollTop - logBox.clientHeight <= 24;
     logBox.textContent = typeof text === 'string' ? text : pretty(text);
-    logBox.scrollTop = logBox.scrollHeight;
+    if (wasAtBottom) {
+      logBox.scrollTop = logBox.scrollHeight;
+    }
   } catch (err) {
     $('logBox').textContent = String(err.message || err);
   }
@@ -313,7 +372,10 @@ async function reloadLogs() {
 
 
 async function sendManualCommand(cmd) {
-  return request(`/api/send?cmd=${encodeURIComponent(cmd)}`, { method: 'POST' });
+  return request(`/api/send?cmd=${encodeURIComponent(cmd)}`, {
+    method: 'POST',
+    timeoutMs: 180000,
+  });
 }
 
 async function sendCommandSequence(commands) {
@@ -322,12 +384,9 @@ async function sendCommandSequence(commands) {
   }
 }
 
-function isJobActiveState(state) {
-  return state === 'printing' || state === 'paused' || state === 'pausing';
-}
-
 function updateFilamentButtons() {
   const active = isJobActiveState(currentJobState);
+  const disabledBase = !isOnline || !uartConnected || active || isBusy;
 
   const heat = $('filamentHeat');
   const cooldown = $('filamentCooldown');
@@ -336,17 +395,21 @@ function updateFilamentButtons() {
     $('extrude20'), $('retract20'),
   ];
 
-  if (heat) heat.disabled = active;
-  if (cooldown) cooldown.disabled = active;
+  if (heat) heat.disabled = disabledBase;
+  if (cooldown) cooldown.disabled = disabledBase;
 
   for (const btn of buttons) {
     if (!btn) continue;
-    btn.disabled = active || !filamentHot;
+    btn.disabled = disabledBase || !filamentHot;
   }
 
   const state = $('filamentState');
   if (state) {
-    if (active) {
+    if (!isOnline) {
+      state.textContent = 'Offline: connect to agent first.';
+    } else if (!uartConnected) {
+      state.textContent = 'UART disconnected: press Connect Printer first.';
+    } else if (active) {
       state.textContent = 'Filament controls disabled while job is active.';
     } else if (filamentHot) {
       state.textContent = 'Hot: extrusion controls enabled.';
@@ -357,42 +420,48 @@ function updateFilamentButtons() {
 }
 
 async function heatFilament() {
+  if (isBusy) return;
   const ok = confirm('Heat nozzle to 200℃ for filament operation?');
   if (!ok) return;
 
+  setBusy(true);
   try {
     $('actionResult').textContent = 'Heating to 200℃...';
     await sendManualCommand('M109 S200');
     filamentHot = true;
     $('actionResult').textContent = 'Nozzle heated to 200℃.';
-    updateFilamentButtons();
     await refresh();
     await reloadLogs();
   } catch (err) {
     filamentHot = false;
     $('actionResult').textContent = String(err.message || err);
-    updateFilamentButtons();
+  } finally {
+    setBusy(false);
   }
 }
 
 async function cooldownFilament() {
+  if (isBusy) return;
   const ok = confirm('Cooldown nozzle?');
   if (!ok) return;
 
+  setBusy(true);
   try {
     await sendManualCommand('M104 S0');
     filamentHot = false;
     $('actionResult').textContent = 'Cooldown command sent.';
-    updateFilamentButtons();
     await refresh();
     await reloadLogs();
   } catch (err) {
     $('actionResult').textContent = String(err.message || err);
+  } finally {
+    setBusy(false);
   }
 }
 
 
 async function sendLevelingSequence(label, commands) {
+  if (isBusy) return;
   if (isJobActiveState(currentJobState)) {
     alert('Leveling controls are disabled while a job is active.');
     return;
@@ -401,6 +470,7 @@ async function sendLevelingSequence(label, commands) {
   const ok = confirm(`${label}?\n\nMake sure the printer area is clear.`);
   if (!ok) return;
 
+  setBusy(true);
   try {
     $('actionResult').textContent = `${label}...`;
     await sendCommandSequence(commands);
@@ -409,11 +479,13 @@ async function sendLevelingSequence(label, commands) {
     await reloadLogs();
   } catch (err) {
     $('actionResult').textContent = String(err.message || err);
+  } finally {
+    setBusy(false);
   }
 }
 
 function updateLevelingButtons() {
-  const active = isJobActiveState(currentJobState);
+  const disabled = !isOnline || !uartConnected || isJobActiveState(currentJobState) || isBusy;
   const ids = [
     'levelHome',
     'levelCenter',
@@ -425,11 +497,12 @@ function updateLevelingButtons() {
 
   for (const id of ids) {
     const btn = $(id);
-    if (btn) btn.disabled = active;
+    if (btn) btn.disabled = disabled;
   }
 }
 
 async function moveFilament(mm) {
+  if (isBusy) return;
   if (!filamentHot) {
     alert('Nozzle is not marked as hot. Press Heat 200℃ first.');
     return;
@@ -444,6 +517,7 @@ async function moveFilament(mm) {
   const ok = confirm(`${direction} ${Math.abs(mm)}mm?\n\nOnly do this when the nozzle is hot and filament movement is expected.`);
   if (!ok) return;
 
+  setBusy(true);
   try {
     $('actionResult').textContent = `${direction} ${Math.abs(mm)}mm...`;
     await sendCommandSequence([
@@ -456,24 +530,181 @@ async function moveFilament(mm) {
     await reloadLogs();
   } catch (err) {
     $('actionResult').textContent = String(err.message || err);
+  } finally {
+    setBusy(false);
   }
 }
 
 async function post(path) {
+  if (isBusy) return;
+  setBusy(true);
   try {
-    await request(path, { method: 'POST' });
+    await request(path, { method: 'POST', timeoutMs: 30000 });
     $('actionResult').textContent = 'OK';
     await refresh();
     await reloadLogs();
   } catch (err) {
     $('actionResult').textContent = String(err.message || err);
+  } finally {
+    setBusy(false);
   }
 }
+
+function getEffectiveGcodeDir() {
+  return defaultGcodeDir || lastGcodeDir || '';
+}
+
+function updateDropZoneDisplay() {
+  const textEl = $('dropZoneText');
+  const subEl = $('dropZoneSub');
+  if (!textEl || !subEl) return;
+
+  if (selectedFileName) {
+    textEl.innerHTML = `Selected: <strong>${escapeHtml(selectedFileName)}</strong>`;
+  } else {
+    textEl.innerHTML = `Drag &amp; drop a <code>.gcode</code> file here, or click to select`;
+  }
+
+  const dir = getEffectiveGcodeDir();
+  if (selectedFilePath) {
+    subEl.textContent = selectedFilePath;
+  } else if (dir) {
+    const mode = defaultGcodeDir ? 'Default folder' : 'Last folder';
+    subEl.textContent = `${mode}: ${dir}`;
+  } else {
+    subEl.textContent = '';
+  }
+}
+
+function setSelectedFileObject(file) {
+  if (!file) return;
+  if (!file.name.toLowerCase().endsWith('.gcode')) {
+    $('uploadResult').textContent = 'Only .gcode files are allowed.';
+    return;
+  }
+  selectedFile = file;
+  selectedFilePath = '';
+  selectedFileName = file.name;
+  $('uploadResult').textContent = `Ready: ${file.name}`;
+  updateDropZoneDisplay();
+  updateUploadButtons();
+}
+
+function setSelectedPath(path, name = '', dir = '') {
+  if (!path) return;
+  if (!path.toLowerCase().endsWith('.gcode')) {
+    $('uploadResult').textContent = 'Only .gcode files are allowed.';
+    return;
+  }
+  const normalized = path.replaceAll('\\', '/');
+  const parts = normalized.split('/');
+  const resolvedName = name || parts[parts.length - 1] || path;
+  const resolvedDir = dir || (parts.length > 1 ? parts.slice(0, -1).join('/') : '');
+
+  selectedFile = null;
+  selectedFilePath = path;
+  selectedFileName = resolvedName;
+
+  if (resolvedDir) {
+    lastGcodeDir = resolvedDir;
+    localStorage.setItem('kokoni_gcode_last_dir', lastGcodeDir);
+  }
+
+  $('uploadResult').textContent = `Ready: ${resolvedName}`;
+  updateDropZoneDisplay();
+  updateUploadButtons();
+}
+
+async function openFilePicker() {
+  if (isJobActiveState(currentJobState) || isBusy) return;
+
+  const wailsApp = window.go?.main?.App;
+  if (wailsApp?.SelectGcodeFile) {
+    try {
+      const picked = await wailsApp.SelectGcodeFile(getEffectiveGcodeDir());
+      if (picked && picked.path) {
+        setSelectedPath(picked.path, picked.name, picked.dir);
+      }
+      return;
+    } catch (err) {
+      $('uploadResult').textContent = String(err?.message || err);
+      return;
+    }
+  }
+
+  $('fileInput')?.click();
+}
+
+$('chooseFile').onclick = openFilePicker;
+$('dropZone').onclick = openFilePicker;
+
+$('dropZone').addEventListener('dragover', (event) => {
+  event.preventDefault();
+  if (isJobActiveState(currentJobState) || isBusy) return;
+  $('dropZone').classList.add('dragover');
+});
+
+$('dropZone').addEventListener('dragleave', () => {
+  $('dropZone').classList.remove('dragover');
+});
+
+$('dropZone').addEventListener('drop', (event) => {
+  event.preventDefault();
+  $('dropZone').classList.remove('dragover');
+  if (isJobActiveState(currentJobState) || isBusy) return;
+
+  const file = event.dataTransfer?.files?.[0];
+  if (file) {
+    setSelectedFileObject(file);
+  }
+});
+
+if (window.runtime?.OnFileDrop) {
+  window.runtime.OnFileDrop((_x, _y, paths) => {
+    $('dropZone')?.classList.remove('dragover');
+    if (isJobActiveState(currentJobState) || isBusy) return;
+    if (Array.isArray(paths) && paths.length > 0) {
+      setSelectedPath(paths[0]);
+    }
+  }, false);
+}
+
+$('saveGcodeDir').onclick = () => {
+  defaultGcodeDir = $('gcodeDirInput').value.trim();
+  localStorage.setItem('kokoni_gcode_default_dir', defaultGcodeDir);
+  if (defaultGcodeDir) {
+    $('gcodeDirStatus').textContent = `Default folder saved: ${defaultGcodeDir}`;
+  } else {
+    $('gcodeDirStatus').textContent = 'Cleared fixed folder (will use last opened folder).';
+  }
+  updateDropZoneDisplay();
+};
+
+$('browseGcodeDir').onclick = async () => {
+  const wailsApp = window.go?.main?.App;
+  if (!wailsApp?.SelectGcodeDirectory) {
+    $('gcodeDirStatus').textContent = 'Folder picker requires Wails desktop runtime.';
+    return;
+  }
+  try {
+    const dir = await wailsApp.SelectGcodeDirectory(getEffectiveGcodeDir());
+    if (dir) {
+      defaultGcodeDir = dir;
+      $('gcodeDirInput').value = dir;
+      localStorage.setItem('kokoni_gcode_default_dir', defaultGcodeDir);
+      $('gcodeDirStatus').textContent = `Default folder saved: ${defaultGcodeDir}`;
+      updateDropZoneDisplay();
+    }
+  } catch (err) {
+    $('gcodeDirStatus').textContent = String(err?.message || err);
+  }
+};
 
 $('saveApi').onclick = async () => {
   apiBase = $('apiBase').value.trim() || API_DEFAULT;
   localStorage.setItem('kokoni_api_base', apiBase);
   await refresh();
+  await reloadLogs();
 };
 
 $('refresh').onclick = async () => {
@@ -483,39 +714,62 @@ $('refresh').onclick = async () => {
 
 
 $('fileInput').onchange = (event) => {
-  selectedFile = event.target.files?.[0] || null;
-  $('uploadResult').textContent = selectedFile ? selectedFile.name : '';
+  const file = event.target.files?.[0] || null;
+  if (file) {
+    setSelectedFileObject(file);
+  }
 };
 
 $('upload').onclick = async () => {
-  if (!selectedFile) {
+  if (isBusy) return;
+  if (!selectedFile && !selectedFilePath) {
     $('uploadResult').textContent = 'Select a .gcode file first.';
     return;
   }
 
-  if (!selectedFile.name.toLowerCase().endsWith('.gcode')) {
-    $('uploadResult').textContent = 'Only .gcode files are allowed.';
-    return;
-  }
-
-  const form = new FormData();
-  form.append('gcode', selectedFile);
-
+  setBusy(true);
   try {
-    const data = await request('/api/job/upload', {
-      method: 'POST',
-      body: form,
-    });
-    $('uploadResult').textContent = `Uploaded: ${data.file_name || selectedFile.name}`;
+    $('uploadResult').textContent = 'Uploading...';
+    let uploadedName = selectedFileName;
+
+    const wailsApp = window.go?.main?.App;
+    if (selectedFilePath && wailsApp?.UploadGcodePath) {
+      const respText = await wailsApp.UploadGcodePath(apiBase, selectedFilePath);
+      try {
+        const parsed = JSON.parse(respText);
+        uploadedName = parsed.file_name || uploadedName;
+      } catch (_) {
+        // keep selectedFileName
+      }
+    } else if (selectedFile) {
+      if (!selectedFile.name.toLowerCase().endsWith('.gcode')) {
+        $('uploadResult').textContent = 'Only .gcode files are allowed.';
+        return;
+      }
+      const form = new FormData();
+      form.append('gcode', selectedFile);
+      const data = await request('/api/job/upload', {
+        method: 'POST',
+        body: form,
+        timeoutMs: 120000,
+      });
+      uploadedName = data.file_name || selectedFile.name;
+    }
+
+    $('uploadResult').textContent = `Uploaded: ${uploadedName}`;
     await refresh();
+    await reloadLogs();
   } catch (err) {
     $('uploadResult').textContent = String(err.message || err);
+  } finally {
+    setBusy(false);
   }
 };
 
 $('start').onclick = () => {
   const ok = confirm('Start printing the uploaded G-code?\n\nCheck that the printer is ready, the build plate is clear, and filament is loaded.');
   if (!ok) return;
+  filamentHot = false;
   post('/api/job/start');
 };
 
@@ -525,6 +779,7 @@ $('resume').onclick = () => post('/api/job/resume');
 $('cancel').onclick = () => {
   const ok = confirm('Cancel the current job?\n\nThe running command may finish before the job stops.');
   if (!ok) return;
+  filamentHot = false;
   post('/api/job/cancel');
 };
 
@@ -573,17 +828,17 @@ $('levelXY9090').onclick = () => sendLevelingSequence('Move to Right Back', [
 ]);
 
 
-
-
-
 $('initUart').onclick = () => post('/api/init');
 $('lightOn').onclick = () => post('/api/light?value=255');
 $('lightOff').onclick = () => post('/api/light?value=0');
 
-updateFilamentButtons();
-updateLevelingButtons();
+updateDropZoneDisplay();
+updateAllButtons({ state: 'unknown' });
 
-refresh();
-reloadLogs();
+async function pollLoop() {
+  await refresh();
+  await reloadLogs();
+  setTimeout(pollLoop, 2000);
+}
 
-setInterval(refresh, 2000);
+pollLoop();

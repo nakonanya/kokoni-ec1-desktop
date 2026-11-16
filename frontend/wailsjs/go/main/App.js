@@ -5,3 +5,15 @@
 export function Greet(arg1) {
   return window['go']['main']['App']['Greet'](arg1);
 }
+
+export function SelectGcodeDirectory(arg1) {
+  return window['go']['main']['App']['SelectGcodeDirectory'](arg1);
+}
+
+export function SelectGcodeFile(arg1) {
+  return window['go']['main']['App']['SelectGcodeFile'](arg1);
+}
+
+export function UploadGcodePath(arg1, arg2) {
+  return window['go']['main']['App']['UploadGcodePath'](arg1, arg2);
+}

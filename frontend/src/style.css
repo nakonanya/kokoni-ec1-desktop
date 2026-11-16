@@ -138,9 +138,41 @@ pre {
 }
 
 input[type="file"] {
-  display: block;
+  display: none;
+}
+
+.drop-zone {
+  border: 2px dashed #3b3b3b;
+  border-radius: 10px;
+  padding: 18px 14px;
   margin-bottom: 12px;
+  text-align: center;
+  background: #121212;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.drop-zone:hover:not(.disabled),
+.drop-zone.dragover {
+  border-color: #4f8cff;
+  background: #161d2b;
+}
+
+.drop-zone.disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.drop-zone-text {
   color: #ddd;
+  font-size: 14px;
+}
+
+.drop-zone-sub {
+  margin-top: 6px;
+  color: #888;
+  font-size: 12px;
+  word-break: break-all;
 }
 
 @media (max-width: 800px) {
@@ -179,7 +211,8 @@ input[type="file"] {
   background: #1f5a32;
 }
 
-.state-paused {
+.state-paused,
+.state-pausing {
   background: #6b5a1f;
 }
 
@@ -392,16 +425,6 @@ details[open] summary {
 
 .advanced-card .agent-url-row {
   margin-top: 6px;
-}
-
-.filament-row {
-  margin-top: 8px;
-}
-
-.control-label {
-  min-width: 70px;
-  color: #aaa;
-  font-size: 13px;
 }
 
 .filament-row {
