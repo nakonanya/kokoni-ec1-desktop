@@ -1,3 +1,7 @@
 build/bin
 node_modules
 frontend/dist
+frontend/package.json.md5
+*.syso
+.DS_Store
+Thumbs.db

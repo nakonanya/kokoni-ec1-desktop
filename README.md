@@ -7,36 +7,39 @@ PC側からプリンターへ接続し、.gcodeのアップロード、印刷の
 
 ## 前提条件
 
-このアプリ単体ではプリンターに接続できません。以下の条件を満たしている必要があります。
+以下の条件を満たしている必要があります。
 
-1. KOKONI EC1側で `kokoni_web` / `kokoni_launcher` が導入済みであること
-2. PC側でADB経由でプリンターが認識されていること
-3. `adb forward tcp:18080 tcp:8080` が有効であること
-4. `http://127.0.0.1:18080/api/status` にアクセスでき、応答があること
+1. KOKONI EC1実機側で `kokoni_web` / `kokoni_launcher` (`kokoni-ec1-server`) が導入済みであること
+2. PC側に `adb` (Android SDK Platform Tools) がインストールされていること
 
-また、gcodeもkokoni-ec1-serverリポジトリのconfigに記載のプロファイルを用いてUltimaker Curaでスライスすることを前提としています。
+また、gcodeも `kokoni-ec1-server` リポジトリのconfigに記載のプロファイルを用いてUltimaker Curaでスライスすることを前提としています。
 
-### 起動と接続に関して
+### 起動と接続に関して（外部スクリプト不要）
 
-アプリ本体（`kokoni-ec1-desktop.exe` など）をそのまま直接起動しても、通信経路が確保されていないためアプリ上でプリンターがConnectedにならず操作できません。
-確実に接続させるため、アプリの起動前に以下の手順を順番に実行する起動用のスクリプト（ラッパースクリプト）を用意して運用することをおすすめします。
+アプリ本体（`kokoni-ec1-desktop` / `kokoni-ec1-desktop.exe`）をそのまま起動するだけで、GUI上から接続準備まで一括で行えます。
 
-サンプルはkokoni-ec1-serverリポジトリのsampleにwindows、linuxそれぞれあります。デスクトップファイルなど用意すると快適です。
+1. 初回起動時、画面上部の **Printer Connection** パネルにプリンターのIPアドレス（例: `192.168.1.50:5555`、USB接続の場合は空欄）を入力し、**Connect & Prepare** をクリックします。
+2. アプリがバックグラウンドで以下の処理を自動実行します：
+   - **Wi-Fi / USB ADB接続の確立** (`adb connect <IP>:5555`)
+   - **稼働中エージェントへの非破壊再接続チェック**（造形中にPCを再接続した場合など、エージェント再起動やログ消去を行わずそのまま再接続）
+   - **未起動時のエージェント初期化・起動** (`adb root`, `kokoni_launcher start`)
+   - **ポート転送の設定** (`adb forward tcp:18080 tcp:8080`)
+   - **プリンター準備完了待機** (`/api/status` が `ready` になるまで待機・失敗時は診断ログを表示)
+3. 設定はOS標準の設定ディレクトリに保存され、**次回以降はアプリを開くだけで自動的に接続・準備が実行されます**。
+   - Linux / WSL: `~/.config/kokoni-ec1-desktop/config.json`
+   - Windows: `%AppData%\kokoni-ec1-desktop\config.json`
 
-1. **ADBでのWi-Fi接続確立** (`adb connect <IP>:5555`)
-2. **実機側のエージェント起動** (`kokoni_launcher start` やサーバー等)
-3. **ポート転送の設定** (`adb forward tcp:18080 tcp:8080`)
-4. **エージェントの準備完了待機** (`http://127.0.0.1:18080/api/status` が応答するまで待機)
-
-上記の手順がすべて完了した後に最後にデスクトップアプリを起動することで、正常に通信が行えるようになります。
+ADB実行パス・ポート番号・G-codeのデフォルト参照フォルダなどの環境依存設定は、画面右上の **Settings**（または下部の `Diagnostics & Configuration` → `Connection & Environment Settings`）からいつでも変更できます。
 
 ## 主な機能
 
-- **Job**: .gcodeファイルのアップロード、開始、一時停止、再開、キャンセル、進捗状況の表示
-- **Printer**: 接続管理、ライトON/OFF
-- **Filament**: 加熱(200℃)、冷却、ロード/アンロード、微調整
-- **Leveling/Access**: ホーム移動、指定位置(前後左右・中央)への移動
-- **Logs**: エージェントログ
+- **Print Task**: 造形開始・一時停止・再開・キャンセル、進捗率および実行行数のリアルタイム表示
+- **G-code File**: `.gcode` ファイルのドラッグ＆ドロップ選択、参照フォルダ記憶／固定フォルダ設定、ストリーミングアップロード
+- **Extruder & Filament**: ノズル加熱 (200℃)・冷却、340mm ロード／アンロード、±20mm 微調整（造形中・冷間時の誤操作防止ロック付き）
+- **Bed Leveling**: 原点復帰 (`G28`)、実機ベッド配置に対応した2Dパッドでの四隅・中央移動
+- **Device & Lighting**: ADB自動接続・再接続、UART初期化、庫内ライト ON/OFF
+- **Agent Log**: エージェントログの自動テール表示（スクロール位置保持対応）
+- **Color Universal Design (CUD)**: 色覚特性や照明環境を問わず視認しやすいライトテーマ配色・形状／線種併用インジケーター
 
 ## 開発・ビルド環境
 

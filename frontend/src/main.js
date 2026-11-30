@@ -1,12 +1,23 @@
 import './style.css';
 
 const API_DEFAULT = 'http://127.0.0.1:18080';
-const GCODE_DIR_DEFAULT = '/mnt/c/Users/ny/Documents/3D_printer/gcode';
 
-let apiBase = localStorage.getItem('kokoni_api_base') || API_DEFAULT;
-const savedDefaultDir = localStorage.getItem('kokoni_gcode_default_dir');
-let defaultGcodeDir = savedDefaultDir !== null ? savedDefaultDir : GCODE_DIR_DEFAULT;
+let appConfig = {
+  adb_target: '',
+  adb_path: 'adb',
+  local_port: 18080,
+  remote_port: 8080,
+  launcher_path: '/system/bin/kokoni_launcher',
+  agent_dir: '/data/local/kokoni_agent',
+  auto_connect: true,
+  gcode_default_dir: '',
+  custom_api_base: '',
+};
+
+let configFilePath = '';
+let apiBase = API_DEFAULT;
 let lastGcodeDir = localStorage.getItem('kokoni_gcode_last_dir') || '';
+
 let selectedFile = null;
 let selectedFilePath = '';
 let selectedFileName = '';
@@ -15,100 +26,253 @@ let currentJobState = 'unknown';
 let isOnline = false;
 let uartConnected = false;
 let isBusy = false;
+let setupRunning = false;
+let setupLastError = '';
 
 document.querySelector('#app').innerHTML = `
   <main class="app">
-    <header class="header">
-      <div>
-        <h1>KOKONI EC1 Controller</h1>
-        <p class="sub">Desktop UI for kokoni_agent</p>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark"></span>
+        <h1>KOKONI EC1</h1>
+        <span class="brand-tag">Device Controller</span>
       </div>
-      <div class="status-pill" id="connPill">checking</div>
+      <div class="topbar-right">
+        <button id="headerSettingsBtn" class="btn-subtle" title="Open Environment Settings">Settings</button>
+        <div class="status-pill" id="connPill">
+          <span class="status-dot"></span>
+          <span id="connLabel">CHECKING</span>
+        </div>
+      </div>
     </header>
 
-    <section class="card">
-      <h2>Job</h2>
-      <div id="jobHuman" class="job-human">loading...</div>
-
-      <div class="row job-actions">
-        <button id="start" class="danger">Start</button>
-        <button id="pause">Pause</button>
-        <button id="resume">Resume</button>
-        <button id="cancel" class="danger">Cancel</button>
+    <section class="panel setup-card" id="setupCard">
+      <div class="panel-head">
+        <h2>Printer Connection</h2>
+        <span class="panel-meta" id="setupModeHint">ADB Auto-Setup</span>
       </div>
-      <div id="actionResult" class="message small-message"></div>
 
+      <div class="row setup-row">
+        <input
+          id="quickAdbTarget"
+          class="input mono"
+          placeholder="Printer IP:Port (e.g. 192.168.1.50:5555, empty = USB)"
+        />
+        <button id="quickConnectBtn" class="primary">Connect &amp; Prepare</button>
+        <button id="cancelSetupBtn" class="danger" hidden>Cancel</button>
+      </div>
 
+      <div id="setupStatusText" class="readout-line">Enter Printer IP (or leave empty for USB) and click Connect &amp; Prepare.</div>
+      <div id="setupStatusDetail" class="setup-detail" hidden></div>
+
+      <details id="setupDiagDetails" hidden>
+        <summary>Diagnostics Output</summary>
+        <pre id="setupDiagBox"></pre>
+      </details>
     </section>
 
-    <section class="card">
-      <h2>G-code Upload</h2>
-      <input id="fileInput" type="file" accept=".gcode" hidden />
-      <div id="dropZone" class="drop-zone">
-        <div id="dropZoneText" class="drop-zone-text">Drag &amp; drop a <code>.gcode</code> file here, or click to select</div>
-        <div id="dropZoneSub" class="drop-zone-sub"></div>
-      </div>
-      <div class="row">
-        <button id="chooseFile">Choose File</button>
-        <button id="upload">Upload</button>
-      </div>
-      <div id="uploadResult" class="message"></div>
-    </section>
+    <div class="workspace-grid">
+      <div class="col-main">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Print Task</h2>
+            <span class="panel-meta">Job Status</span>
+          </div>
 
-    <section class="card">
-      <h2>Logs</h2>
-      <pre id="logBox">no logs</pre>
-    </section>
+          <div id="jobHuman" class="job-human">loading...</div>
 
-    <section class="card">
-      <h2>Filament</h2>
-      <div id="filamentState" class="message small-message">Cold: heat first before extrude/retract.</div>
+          <div class="transport-bar">
+            <button id="start" class="primary">Start Print</button>
+            <button id="pause">Pause</button>
+            <button id="resume">Resume</button>
+            <button id="cancel" class="danger">Cancel</button>
+          </div>
+          <div id="actionResult" class="status-bar">Ready</div>
+        </section>
 
-      <div class="row filament-row">
-        <button id="filamentHeat">Heat 200℃</button>
-        <button id="filamentCooldown">Cooldown</button>
-      </div>
+        <section class="panel">
+          <div class="panel-head">
+            <h2>G-code File</h2>
+            <span class="panel-meta">Upload</span>
+          </div>
 
-      <div class="row filament-row">
-        <span class="control-label">Preset</span>
-        <button id="filamentLoad340">Load 340mm</button>
-        <button id="filamentUnload340" class="danger">Unload 340mm</button>
-      </div>
+          <input id="fileInput" type="file" accept=".gcode" hidden />
+          <div id="dropZone" class="drop-zone">
+            <div id="dropZoneText" class="drop-zone-text">Drop <code>.gcode</code> file here or click to browse</div>
+            <div id="dropZoneSub" class="drop-zone-sub mono"></div>
+          </div>
 
-      <div class="row filament-row">
-        <span class="control-label">Fine</span>
-        <button id="extrude20">+20mm</button>
-        <button id="retract20">-20mm</button>
-      </div>
-    </section>
+          <div class="row upload-bar">
+            <button id="chooseFile">Browse...</button>
+            <button id="upload" class="primary">Upload to Printer</button>
+            <span id="uploadResult" class="upload-status mono"></span>
+          </div>
+        </section>
 
-    <section class="card">
-      <h2>Leveling</h2>
-
-      <div class="row leveling-row">
-        <button id="levelHome">Home</button>
-        <button id="levelCenter">Center</button>
+        <section class="panel log-panel">
+          <div class="panel-head">
+            <h2>Agent Log</h2>
+            <span class="panel-meta">Latest 30 lines</span>
+          </div>
+          <pre id="logBox">no logs</pre>
+        </section>
       </div>
 
-      <div class="row leveling-row">
-        <button id="levelXY1010">Left Front</button>
-        <button id="levelXY9010">Right Front</button>
-        <button id="levelXY1090">Left Back</button>
-        <button id="levelXY9090">Right Back</button>
-      </div>
-    </section>
+      <div class="col-side">
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Extruder &amp; Filament</h2>
+            <span id="filamentBadge" class="thermal-tag">○ COLD</span>
+          </div>
 
-    <section class="card">
-      <h2>Printer</h2>
-      <div class="row">
-        <button id="initUart">Connect Printer</button>
-        <button id="lightOn">Light ON</button>
-        <button id="lightOff">Light OFF</button>
-      </div>
-    </section>
+          <div id="filamentState" class="readout-line">Cold: heat first before extrude/retract.</div>
 
-    <section class="card compact-card advanced-card">
-      <h2>Advanced</h2>
+          <div class="control-group">
+            <div class="control-row">
+              <span class="control-label">Thermal</span>
+              <div class="btn-pair">
+                <button id="filamentHeat">Heat 200°C</button>
+                <button id="filamentCooldown">Cooldown</button>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <span class="control-label">Preset</span>
+              <div class="btn-pair">
+                <button id="filamentLoad340">Load 340mm</button>
+                <button id="filamentUnload340" class="danger">Unload 340mm</button>
+              </div>
+            </div>
+
+            <div class="control-row">
+              <span class="control-label">Fine Jog</span>
+              <div class="btn-pair">
+                <button id="extrude20">+20mm</button>
+                <button id="retract20">-20mm</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Bed Leveling</h2>
+            <button id="levelHome" class="btn-compact">Home (G28)</button>
+          </div>
+
+          <div class="bed-pad">
+            <button id="levelBackLeft" class="pad-btn">
+              <span class="pad-title">Left Back</span>
+              <span class="pad-coord">X0 Y100</span>
+            </button>
+            <button id="levelBackRight" class="pad-btn">
+              <span class="pad-title">Right Back</span>
+              <span class="pad-coord">X100 Y100</span>
+            </button>
+
+            <button id="levelCenter" class="pad-btn pad-center">
+              <span class="pad-title">Center</span>
+              <span class="pad-coord">X50 Y50 · Z45</span>
+            </button>
+
+            <button id="levelFrontLeft" class="pad-btn">
+              <span class="pad-title">Left Front</span>
+              <span class="pad-coord">X0 Y0</span>
+            </button>
+            <button id="levelFrontRight" class="pad-btn">
+              <span class="pad-title">Right Front</span>
+              <span class="pad-coord">X100 Y0</span>
+            </button>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <h2>Device &amp; Lighting</h2>
+            <span class="panel-meta">Control</span>
+          </div>
+          <div class="hw-grid">
+            <button id="lightOn">Light ON</button>
+            <button id="lightOff">Light OFF</button>
+            <button id="initUart">Init UART</button>
+            <button id="printerPrepareBtn">Reconnect</button>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <section class="panel inspector-panel">
+      <div class="panel-head inspector-head">
+        <h2>Diagnostics &amp; Configuration</h2>
+      </div>
+
+      <details id="envSettingsDetails">
+        <summary>Connection &amp; Environment Settings</summary>
+        <div class="settings-panel">
+          <div class="settings-grid">
+            <label class="field">
+              <span>Printer ADB Target (IP:Port or Serial)</span>
+              <input id="cfgAdbTarget" class="input mono" placeholder="e.g. 192.168.1.50:5555 (empty = USB)" />
+            </label>
+
+            <label class="field">
+              <span>ADB Executable Path</span>
+              <div class="row field-inline">
+                <input id="cfgAdbPath" class="input mono" placeholder="adb" />
+                <button id="browseAdbPath" type="button">Browse</button>
+              </div>
+            </label>
+
+            <label class="field">
+              <span>Local Port (PC)</span>
+              <input id="cfgLocalPort" class="input mono" type="number" min="1" max="65535" />
+            </label>
+
+            <label class="field">
+              <span>Remote Port (Printer)</span>
+              <input id="cfgRemotePort" class="input mono" type="number" min="1" max="65535" />
+            </label>
+
+            <label class="field field-wide">
+              <span>Default G-code Folder (leave empty to remember last opened folder)</span>
+              <div class="row field-inline">
+                <input id="cfgGcodeDir" class="input mono" placeholder="e.g. /mnt/c/Users/.../gcode or C:\\Users\\...\\gcode" />
+                <button id="browseGcodeDir" type="button">Browse</button>
+              </div>
+            </label>
+
+            <label class="field">
+              <span>Printer Launcher Path</span>
+              <input id="cfgLauncherPath" class="input mono" placeholder="/system/bin/kokoni_launcher" />
+            </label>
+
+            <label class="field">
+              <span>Printer Agent Directory</span>
+              <input id="cfgAgentDir" class="input mono" placeholder="/data/local/kokoni_agent" />
+            </label>
+
+            <label class="field field-wide">
+              <span>Custom Agent URL Override (optional, leave empty for http://127.0.0.1:&lt;LocalPort&gt;)</span>
+              <input id="cfgCustomApiBase" class="input mono" placeholder="http://127.0.0.1:18080" />
+            </label>
+          </div>
+
+          <label class="checkbox-row">
+            <input id="cfgAutoConnect" type="checkbox" checked />
+            <span>Automatically connect ADB &amp; prepare printer agent on app launch</span>
+          </label>
+
+          <div class="row settings-actions">
+            <button id="saveCfgBtn" type="button">Save Settings</button>
+            <button id="saveAndConnectBtn" class="primary" type="button">Save &amp; Connect</button>
+            <button id="forceRestartAgentBtn" class="danger" type="button">Force Restart Agent</button>
+            <button id="refresh" type="button">Refresh Telemetry</button>
+          </div>
+
+          <div id="cfgSaveStatus" class="readout-line"></div>
+          <div id="cfgFilePathNote" class="config-path-note mono"></div>
+        </div>
+      </details>
 
       <details>
         <summary>Raw Job JSON</summary>
@@ -118,25 +282,6 @@ document.querySelector('#app').innerHTML = `
       <details>
         <summary>Raw Status JSON</summary>
         <pre id="statusBox">loading...</pre>
-      </details>
-
-      <details>
-        <summary>G-code Folder</summary>
-        <div class="row agent-url-row">
-          <input id="gcodeDirInput" class="input" placeholder="Leave empty to remember last opened folder" value="${defaultGcodeDir}" />
-          <button id="browseGcodeDir">Browse</button>
-          <button id="saveGcodeDir">Save</button>
-        </div>
-        <div id="gcodeDirStatus" class="message small-message"></div>
-      </details>
-
-      <details>
-        <summary>Agent URL</summary>
-        <div class="row agent-url-row">
-          <input id="apiBase" class="input" value="${apiBase}" />
-          <button id="saveApi">Save</button>
-          <button id="refresh">Refresh</button>
-        </div>
       </details>
     </section>
   </main>
@@ -150,6 +295,65 @@ function endpoint(path) {
 
 function pretty(value) {
   return JSON.stringify(value, null, 2);
+}
+
+function computeApiBaseFromConfig(cfg) {
+  if (cfg.custom_api_base && cfg.custom_api_base.trim()) {
+    return cfg.custom_api_base.trim().replace(/\/+$/, '');
+  }
+  const port = Number(cfg.local_port) > 0 ? Number(cfg.local_port) : 18080;
+  return `http://127.0.0.1:${port}`;
+}
+
+function syncFormFromConfig() {
+  $('quickAdbTarget').value = appConfig.adb_target || '';
+  $('cfgAdbTarget').value = appConfig.adb_target || '';
+  $('cfgAdbPath').value = appConfig.adb_path || 'adb';
+  $('cfgLocalPort').value = String(appConfig.local_port || 18080);
+  $('cfgRemotePort').value = String(appConfig.remote_port || 8080);
+  $('cfgGcodeDir').value = appConfig.gcode_default_dir || '';
+  $('cfgLauncherPath').value = appConfig.launcher_path || '/system/bin/kokoni_launcher';
+  $('cfgAgentDir').value = appConfig.agent_dir || '/data/local/kokoni_agent';
+  $('cfgCustomApiBase').value = appConfig.custom_api_base || '';
+  $('cfgAutoConnect').checked = Boolean(appConfig.auto_connect);
+
+  if (configFilePath) {
+    $('cfgFilePathNote').textContent = `Config file: ${configFilePath}`;
+  }
+}
+
+function readConfigFromForm(overrideAdbTarget = null) {
+  const adbTarget = overrideAdbTarget !== null
+    ? overrideAdbTarget.trim()
+    : $('cfgAdbTarget').value.trim();
+
+  return {
+    adb_target: adbTarget,
+    adb_path: $('cfgAdbPath').value.trim() || 'adb',
+    local_port: Number($('cfgLocalPort').value) || 18080,
+    remote_port: Number($('cfgRemotePort').value) || 8080,
+    gcode_default_dir: $('cfgGcodeDir').value.trim(),
+    launcher_path: $('cfgLauncherPath').value.trim() || '/system/bin/kokoni_launcher',
+    agent_dir: $('cfgAgentDir').value.trim() || '/data/local/kokoni_agent',
+    custom_api_base: $('cfgCustomApiBase').value.trim(),
+    auto_connect: Boolean($('cfgAutoConnect').checked),
+  };
+}
+
+async function persistConfig(nextCfg) {
+  const wailsApp = window.go?.main?.App;
+  if (wailsApp?.SaveConfig) {
+    const resp = await wailsApp.SaveConfig(nextCfg);
+    appConfig = resp.config;
+    configFilePath = resp.config_path || configFilePath;
+    apiBase = resp.api_base || computeApiBaseFromConfig(appConfig);
+  } else {
+    appConfig = { ...appConfig, ...nextCfg };
+    apiBase = computeApiBaseFromConfig(appConfig);
+  }
+
+  syncFormFromConfig();
+  updateDropZoneDisplay();
 }
 
 async function request(path, options = {}) {
@@ -181,10 +385,33 @@ async function request(path, options = {}) {
   }
 }
 
-function setConn(ok, text) {
+function setConn(state, text) {
   const pill = $('connPill');
-  pill.textContent = text;
-  pill.className = ok ? 'status-pill ok' : 'status-pill ng';
+  const label = $('connLabel');
+  if (label) {
+    label.textContent = String(text).toUpperCase();
+  } else {
+    pill.textContent = text;
+  }
+  if (state === 'ok') {
+    pill.className = 'status-pill ok';
+  } else if (state === 'connecting') {
+    pill.className = 'status-pill connecting';
+  } else {
+    pill.className = 'status-pill ng';
+  }
+}
+
+function updateSetupCardVisibility() {
+  const card = $('setupCard');
+  if (!card) return;
+
+  const shouldShow = setupRunning || !isOnline || !uartConnected || Boolean(setupLastError);
+  card.hidden = !shouldShow;
+
+  $('quickAdbTarget').disabled = setupRunning;
+  $('quickConnectBtn').disabled = setupRunning || isBusy;
+  $('cancelSetupBtn').hidden = !setupRunning;
 }
 
 function isJobActiveState(state) {
@@ -204,7 +431,7 @@ function updateJobButtons(job) {
   resume.disabled = true;
   cancel.disabled = true;
 
-  if (!isOnline || !uartConnected || isBusy) {
+  if (!isOnline || !uartConnected || isBusy || setupRunning) {
     return;
   }
 
@@ -228,7 +455,7 @@ function updateJobButtons(job) {
 }
 
 function updateUploadButtons() {
-  const chooseDisabled = isJobActiveState(currentJobState) || isBusy;
+  const chooseDisabled = isJobActiveState(currentJobState) || isBusy || setupRunning;
   const hasSelection = Boolean(selectedFile) || Boolean(selectedFilePath);
   const uploadDisabled = !isOnline || chooseDisabled || !hasSelection;
 
@@ -247,13 +474,19 @@ function updateUploadButtons() {
 
 function updatePrinterButtons() {
   const active = isJobActiveState(currentJobState);
+  const prepareBtn = $('printerPrepareBtn');
+  const forceRestartBtn = $('forceRestartAgentBtn');
+  const saveAndConnectBtn = $('saveAndConnectBtn');
   const initUart = $('initUart');
   const lightOn = $('lightOn');
   const lightOff = $('lightOff');
 
-  if (initUart) initUart.disabled = !isOnline || active || isBusy;
-  if (lightOn) lightOn.disabled = !isOnline || !uartConnected || isBusy;
-  if (lightOff) lightOff.disabled = !isOnline || !uartConnected || isBusy;
+  if (prepareBtn) prepareBtn.disabled = active || isBusy || setupRunning;
+  if (forceRestartBtn) forceRestartBtn.disabled = active || isBusy || setupRunning;
+  if (saveAndConnectBtn) saveAndConnectBtn.disabled = active || isBusy || setupRunning;
+  if (initUart) initUart.disabled = !isOnline || active || isBusy || setupRunning;
+  if (lightOn) lightOn.disabled = !isOnline || !uartConnected || isBusy || setupRunning;
+  if (lightOff) lightOff.disabled = !isOnline || !uartConnected || isBusy || setupRunning;
 }
 
 function updateAllButtons(job) {
@@ -262,6 +495,7 @@ function updateAllButtons(job) {
   updateFilamentButtons();
   updateLevelingButtons();
   updatePrinterButtons();
+  updateSetupCardVisibility();
 }
 
 function setBusy(busy) {
@@ -269,14 +503,35 @@ function setBusy(busy) {
   updateAllButtons({ state: currentJobState });
 }
 
+function jobStateSymbol(state) {
+  switch (state) {
+    case 'printing':
+      return '▶ ';
+    case 'paused':
+    case 'pausing':
+      return '❚❚ ';
+    case 'done':
+      return '✓ ';
+    case 'uploaded':
+      return '● ';
+    case 'cancelled':
+    case 'error':
+    case 'interrupted':
+      return '✕ ';
+    default:
+      return '○ ';
+  }
+}
+
 function renderJob(job) {
   const summary = job.summary || {};
   const pct = job.progress_pct || 0;
   const warnings = summary.warnings || [];
+  const rawState = job.state || 'unknown';
+  const stateClass = `state-${rawState}`;
+  const stateLabel = `${jobStateSymbol(rawState)}${String(rawState).toUpperCase()}`;
 
-  const stateClass = `state-${job.state || 'unknown'}`;
-
-  const visibleWarnings = warnings.filter(w => {
+  const visibleWarnings = warnings.filter((w) => {
     const text = String(w);
     if (text.includes('M140 is present')) return false;
     if (text.includes('M106 is present')) return false;
@@ -284,22 +539,25 @@ function renderJob(job) {
   });
 
   const warningHtml = visibleWarnings.length
-    ? `<div class="warnings">${visibleWarnings.map(w => `<div>⚠ ${escapeHtml(w)}</div>`).join('')}</div>`
+    ? `<div class="warnings">${visibleWarnings.map((w) => `<div><span class="warn-tag">▲ WARN</span>${escapeHtml(w)}</div>`).join('')}</div>`
     : ``;
+
+  const curLine = Number(job.current_line || 0).toLocaleString('en-US');
+  const totLine = Number(job.total_lines || 0).toLocaleString('en-US');
 
   return `
     <div class="job-top">
-      <span class="state ${stateClass}">${escapeHtml(job.state || 'unknown')}</span>
-      <span class="muted">${escapeHtml(job.file_name || 'no file')}</span>
+      <span class="job-filename mono">${escapeHtml(job.file_name || 'No G-code loaded')}</span>
+      <span class="state ${stateClass}">${escapeHtml(stateLabel)}</span>
+    </div>
+
+    <div class="job-metrics">
+      <span class="job-pct mono">${pct}%</span>
+      <span class="job-lines mono">${curLine} / ${totLine} LINES</span>
     </div>
 
     <div class="progress">
       <div class="progress-bar" style="width:${Math.max(0, Math.min(100, pct))}%"></div>
-    </div>
-
-    <div class="job-line">
-      <strong>${pct}%</strong>
-      <span>${job.current_line || 0} / ${job.total_lines || 0} lines</span>
     </div>
 
     ${warningHtml}
@@ -324,6 +582,10 @@ async function refresh() {
     uartConnected = status?.uart_connected !== false;
     currentJobState = job?.state || 'unknown';
 
+    if (uartConnected) {
+      setupLastError = '';
+    }
+
     if (!uartConnected || isJobActiveState(currentJobState)) {
       filamentHot = false;
     }
@@ -333,10 +595,12 @@ async function refresh() {
     $('jobHuman').innerHTML = renderJob(job);
     updateAllButtons(job);
 
-    if (uartConnected) {
-      setConn(true, 'connected');
-    } else {
-      setConn(false, 'uart disconnected');
+    if (!setupRunning) {
+      if (uartConnected) {
+        setConn('ok', 'connected');
+      } else {
+        setConn('ng', 'uart disconnected');
+      }
     }
 
     return { status, job };
@@ -350,13 +614,16 @@ async function refresh() {
     $('jobBox').textContent = 'unavailable';
     $('jobHuman').textContent = 'unavailable';
     updateDropZoneDisplay();
-updateAllButtons({ state: 'unknown' });
-    setConn(false, 'offline');
+    updateAllButtons({ state: 'unknown' });
+    if (!setupRunning) {
+      setConn('ng', 'offline');
+    }
     return null;
   }
 }
 
 async function reloadLogs() {
+  if (!isOnline) return;
   try {
     const text = await request('/api/logs?lines=30');
     const logBox = $('logBox');
@@ -370,6 +637,76 @@ async function reloadLogs() {
   }
 }
 
+async function runSetup(forceRestart = false) {
+  const wailsApp = window.go?.main?.App;
+  if (!wailsApp?.ConnectAndPrepare) {
+    $('setupStatusText').textContent = 'ADB auto-setup requires the Wails desktop runtime.';
+    await refresh();
+    return;
+  }
+  if (setupRunning) return;
+
+  setupRunning = true;
+  setupLastError = '';
+  $('setupDiagDetails').hidden = true;
+  $('setupDiagBox').textContent = '';
+  $('setupStatusDetail').hidden = true;
+  $('setupStatusDetail').textContent = '';
+  $('setupStatusText').textContent = forceRestart
+    ? 'Restarting printer agent via ADB...'
+    : 'Starting connection setup...';
+  setConn('connecting', 'connecting...');
+  updateAllButtons({ state: currentJobState });
+
+  try {
+    const res = await wailsApp.ConnectAndPrepare(Boolean(forceRestart));
+    if (res?.api_base) {
+      apiBase = res.api_base;
+    }
+
+    if (res?.success) {
+      setupLastError = '';
+      $('setupStatusText').textContent = res.message || 'KOKONI printer is ready.';
+      $('setupStatusDetail').hidden = true;
+    } else if (res?.cancelled) {
+      setupLastError = 'cancelled';
+      $('setupStatusText').textContent = res.message || 'Connection setup cancelled.';
+    } else {
+      setupLastError = res?.message || 'Connection failed.';
+      $('setupStatusText').textContent = setupLastError;
+      if (res?.diagnostics) {
+        $('setupDiagBox').textContent = res.diagnostics;
+        $('setupDiagDetails').hidden = false;
+      }
+    }
+  } catch (err) {
+    setupLastError = String(err?.message || err);
+    $('setupStatusText').textContent = setupLastError;
+  } finally {
+    setupRunning = false;
+    await refresh();
+    await reloadLogs();
+    updateAllButtons({ state: currentJobState });
+  }
+}
+
+if (window.runtime?.EventsOnMultiple) {
+  window.runtime.EventsOnMultiple('setup:progress', (progress) => {
+    if (!progress) return;
+    if (progress.message) {
+      $('setupStatusText').textContent = progress.message;
+    }
+    const detailEl = $('setupStatusDetail');
+    if (detailEl) {
+      if (progress.detail) {
+        detailEl.textContent = progress.detail;
+        detailEl.hidden = false;
+      } else {
+        detailEl.hidden = true;
+      }
+    }
+  }, -1);
+}
 
 async function sendManualCommand(cmd) {
   return request(`/api/send?cmd=${encodeURIComponent(cmd)}`, {
@@ -386,7 +723,7 @@ async function sendCommandSequence(commands) {
 
 function updateFilamentButtons() {
   const active = isJobActiveState(currentJobState);
-  const disabledBase = !isOnline || !uartConnected || active || isBusy;
+  const disabledBase = !isOnline || !uartConnected || active || isBusy || setupRunning;
 
   const heat = $('filamentHeat');
   const cooldown = $('filamentCooldown');
@@ -403,12 +740,26 @@ function updateFilamentButtons() {
     btn.disabled = disabledBase || !filamentHot;
   }
 
+  const badge = $('filamentBadge');
+  if (badge) {
+    if (active) {
+      badge.textContent = '■ LOCKED';
+      badge.className = 'thermal-tag locked';
+    } else if (filamentHot) {
+      badge.textContent = '▲ 200°C HOT';
+      badge.className = 'thermal-tag hot';
+    } else {
+      badge.textContent = '○ COLD';
+      badge.className = 'thermal-tag';
+    }
+  }
+
   const state = $('filamentState');
   if (state) {
     if (!isOnline) {
       state.textContent = 'Offline: connect to agent first.';
     } else if (!uartConnected) {
-      state.textContent = 'UART disconnected: press Connect Printer first.';
+      state.textContent = 'UART disconnected: press Init UART or Reconnect.';
     } else if (active) {
       state.textContent = 'Filament controls disabled while job is active.';
     } else if (filamentHot) {
@@ -420,7 +771,7 @@ function updateFilamentButtons() {
 }
 
 async function heatFilament() {
-  if (isBusy) return;
+  if (isBusy || setupRunning) return;
   const ok = confirm('Heat nozzle to 200℃ for filament operation?');
   if (!ok) return;
 
@@ -441,7 +792,7 @@ async function heatFilament() {
 }
 
 async function cooldownFilament() {
-  if (isBusy) return;
+  if (isBusy || setupRunning) return;
   const ok = confirm('Cooldown nozzle?');
   if (!ok) return;
 
@@ -459,9 +810,8 @@ async function cooldownFilament() {
   }
 }
 
-
 async function sendLevelingSequence(label, commands) {
-  if (isBusy) return;
+  if (isBusy || setupRunning) return;
   if (isJobActiveState(currentJobState)) {
     alert('Leveling controls are disabled while a job is active.');
     return;
@@ -485,14 +835,14 @@ async function sendLevelingSequence(label, commands) {
 }
 
 function updateLevelingButtons() {
-  const disabled = !isOnline || !uartConnected || isJobActiveState(currentJobState) || isBusy;
+  const disabled = !isOnline || !uartConnected || isJobActiveState(currentJobState) || isBusy || setupRunning;
   const ids = [
     'levelHome',
     'levelCenter',
-    'levelXY1010',
-    'levelXY9010',
-    'levelXY1090',
-    'levelXY9090',
+    'levelFrontLeft',
+    'levelFrontRight',
+    'levelBackLeft',
+    'levelBackRight',
   ];
 
   for (const id of ids) {
@@ -502,7 +852,7 @@ function updateLevelingButtons() {
 }
 
 async function moveFilament(mm) {
-  if (isBusy) return;
+  if (isBusy || setupRunning) return;
   if (!filamentHot) {
     alert('Nozzle is not marked as hot. Press Heat 200℃ first.');
     return;
@@ -536,7 +886,7 @@ async function moveFilament(mm) {
 }
 
 async function post(path) {
-  if (isBusy) return;
+  if (isBusy || setupRunning) return;
   setBusy(true);
   try {
     await request(path, { method: 'POST', timeoutMs: 30000 });
@@ -551,7 +901,7 @@ async function post(path) {
 }
 
 function getEffectiveGcodeDir() {
-  return defaultGcodeDir || lastGcodeDir || '';
+  return appConfig.gcode_default_dir || lastGcodeDir || '';
 }
 
 function updateDropZoneDisplay() {
@@ -562,14 +912,14 @@ function updateDropZoneDisplay() {
   if (selectedFileName) {
     textEl.innerHTML = `Selected: <strong>${escapeHtml(selectedFileName)}</strong>`;
   } else {
-    textEl.innerHTML = `Drag &amp; drop a <code>.gcode</code> file here, or click to select`;
+    textEl.innerHTML = `Drop <code>.gcode</code> file here or click to browse`;
   }
 
   const dir = getEffectiveGcodeDir();
   if (selectedFilePath) {
     subEl.textContent = selectedFilePath;
   } else if (dir) {
-    const mode = defaultGcodeDir ? 'Default folder' : 'Last folder';
+    const mode = appConfig.gcode_default_dir ? 'Default folder' : 'Last folder';
     subEl.textContent = `${mode}: ${dir}`;
   } else {
     subEl.textContent = '';
@@ -616,7 +966,7 @@ function setSelectedPath(path, name = '', dir = '') {
 }
 
 async function openFilePicker() {
-  if (isJobActiveState(currentJobState) || isBusy) return;
+  if (isJobActiveState(currentJobState) || isBusy || setupRunning) return;
 
   const wailsApp = window.go?.main?.App;
   if (wailsApp?.SelectGcodeFile) {
@@ -635,12 +985,120 @@ async function openFilePicker() {
   $('fileInput')?.click();
 }
 
+$('headerSettingsBtn').onclick = () => {
+  const details = $('envSettingsDetails');
+  if (details) {
+    details.open = true;
+    details.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }
+};
+
+$('quickConnectBtn').onclick = async () => {
+  try {
+    const nextCfg = readConfigFromForm($('quickAdbTarget').value);
+    await persistConfig(nextCfg);
+    await runSetup(false);
+  } catch (err) {
+    $('setupStatusText').textContent = String(err?.message || err);
+  }
+};
+
+$('quickAdbTarget').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    $('quickConnectBtn').click();
+  }
+});
+
+$('cancelSetupBtn').onclick = async () => {
+  try {
+    await window.go?.main?.App?.CancelSetup?.();
+  } catch (_) {
+    // ignore
+  }
+};
+
+$('printerPrepareBtn').onclick = () => runSetup(false);
+
+$('saveCfgBtn').onclick = async () => {
+  try {
+    await persistConfig(readConfigFromForm());
+    $('cfgSaveStatus').textContent = 'Settings saved.';
+    await refresh();
+  } catch (err) {
+    $('cfgSaveStatus').textContent = String(err?.message || err);
+  }
+};
+
+$('saveAndConnectBtn').onclick = async () => {
+  try {
+    await persistConfig(readConfigFromForm());
+    $('cfgSaveStatus').textContent = 'Settings saved. Starting connection...';
+    await runSetup(false);
+  } catch (err) {
+    $('cfgSaveStatus').textContent = String(err?.message || err);
+  }
+};
+
+$('forceRestartAgentBtn').onclick = async () => {
+  if (isJobActiveState(currentJobState)) {
+    alert('Cannot restart agent while a print job is active.');
+    return;
+  }
+  const ok = confirm('Force restart kokoni_launcher on the printer and clear current.log?');
+  if (!ok) return;
+
+  try {
+    await persistConfig(readConfigFromForm());
+    await runSetup(true);
+  } catch (err) {
+    $('cfgSaveStatus').textContent = String(err?.message || err);
+  }
+};
+
+$('browseGcodeDir').onclick = async () => {
+  const wailsApp = window.go?.main?.App;
+  if (!wailsApp?.SelectGcodeDirectory) {
+    $('cfgSaveStatus').textContent = 'Folder picker requires Wails desktop runtime.';
+    return;
+  }
+  try {
+    const dir = await wailsApp.SelectGcodeDirectory($('cfgGcodeDir').value.trim() || getEffectiveGcodeDir());
+    if (dir) {
+      $('cfgGcodeDir').value = dir;
+    }
+  } catch (err) {
+    $('cfgSaveStatus').textContent = String(err?.message || err);
+  }
+};
+
+$('browseAdbPath').onclick = async () => {
+  const wailsApp = window.go?.main?.App;
+  if (!wailsApp?.SelectADBExecutable) {
+    $('cfgSaveStatus').textContent = 'File picker requires Wails desktop runtime.';
+    return;
+  }
+  try {
+    const picked = await wailsApp.SelectADBExecutable($('cfgAdbPath').value.trim());
+    if (picked) {
+      $('cfgAdbPath').value = picked;
+    }
+  } catch (err) {
+    $('cfgSaveStatus').textContent = String(err?.message || err);
+  }
+};
+
+$('refresh').onclick = async () => {
+  await refresh();
+  await reloadLogs();
+};
+
 $('chooseFile').onclick = openFilePicker;
 $('dropZone').onclick = openFilePicker;
 
 $('dropZone').addEventListener('dragover', (event) => {
   event.preventDefault();
-  if (isJobActiveState(currentJobState) || isBusy) return;
+  if (isJobActiveState(currentJobState) || isBusy || setupRunning) return;
   $('dropZone').classList.add('dragover');
 });
 
@@ -651,7 +1109,7 @@ $('dropZone').addEventListener('dragleave', () => {
 $('dropZone').addEventListener('drop', (event) => {
   event.preventDefault();
   $('dropZone').classList.remove('dragover');
-  if (isJobActiveState(currentJobState) || isBusy) return;
+  if (isJobActiveState(currentJobState) || isBusy || setupRunning) return;
 
   const file = event.dataTransfer?.files?.[0];
   if (file) {
@@ -662,56 +1120,12 @@ $('dropZone').addEventListener('drop', (event) => {
 if (window.runtime?.OnFileDrop) {
   window.runtime.OnFileDrop((_x, _y, paths) => {
     $('dropZone')?.classList.remove('dragover');
-    if (isJobActiveState(currentJobState) || isBusy) return;
+    if (isJobActiveState(currentJobState) || isBusy || setupRunning) return;
     if (Array.isArray(paths) && paths.length > 0) {
       setSelectedPath(paths[0]);
     }
   }, false);
 }
-
-$('saveGcodeDir').onclick = () => {
-  defaultGcodeDir = $('gcodeDirInput').value.trim();
-  localStorage.setItem('kokoni_gcode_default_dir', defaultGcodeDir);
-  if (defaultGcodeDir) {
-    $('gcodeDirStatus').textContent = `Default folder saved: ${defaultGcodeDir}`;
-  } else {
-    $('gcodeDirStatus').textContent = 'Cleared fixed folder (will use last opened folder).';
-  }
-  updateDropZoneDisplay();
-};
-
-$('browseGcodeDir').onclick = async () => {
-  const wailsApp = window.go?.main?.App;
-  if (!wailsApp?.SelectGcodeDirectory) {
-    $('gcodeDirStatus').textContent = 'Folder picker requires Wails desktop runtime.';
-    return;
-  }
-  try {
-    const dir = await wailsApp.SelectGcodeDirectory(getEffectiveGcodeDir());
-    if (dir) {
-      defaultGcodeDir = dir;
-      $('gcodeDirInput').value = dir;
-      localStorage.setItem('kokoni_gcode_default_dir', defaultGcodeDir);
-      $('gcodeDirStatus').textContent = `Default folder saved: ${defaultGcodeDir}`;
-      updateDropZoneDisplay();
-    }
-  } catch (err) {
-    $('gcodeDirStatus').textContent = String(err?.message || err);
-  }
-};
-
-$('saveApi').onclick = async () => {
-  apiBase = $('apiBase').value.trim() || API_DEFAULT;
-  localStorage.setItem('kokoni_api_base', apiBase);
-  await refresh();
-  await reloadLogs();
-};
-
-$('refresh').onclick = async () => {
-  await refresh();
-  await reloadLogs();
-};
-
 
 $('fileInput').onchange = (event) => {
   const file = event.target.files?.[0] || null;
@@ -721,7 +1135,7 @@ $('fileInput').onchange = (event) => {
 };
 
 $('upload').onclick = async () => {
-  if (isBusy) return;
+  if (isBusy || setupRunning) return;
   if (!selectedFile && !selectedFilePath) {
     $('uploadResult').textContent = 'Select a .gcode file first.';
     return;
@@ -792,7 +1206,6 @@ $('filamentUnload340').onclick = () => moveFilament(-340);
 $('extrude20').onclick = () => moveFilament(20);
 $('retract20').onclick = () => moveFilament(-20);
 
-
 $('levelHome').onclick = () => sendLevelingSequence('Home', [
   'G28',
 ]);
@@ -803,42 +1216,76 @@ $('levelCenter').onclick = () => sendLevelingSequence('Move to center', [
   'G1 X50 Y50 F3000',
 ]);
 
-$('levelXY1010').onclick = () => sendLevelingSequence('Move to Left Front', [
+$('levelFrontLeft').onclick = () => sendLevelingSequence('Move to Left Front', [
   'G90',
   'G1 Z45 F900',
   'G1 X0 Y0 F3000',
 ]);
 
-$('levelXY9010').onclick = () => sendLevelingSequence('Move to Right Front', [
+$('levelFrontRight').onclick = () => sendLevelingSequence('Move to Right Front', [
   'G90',
   'G1 Z45 F900',
   'G1 X100 Y0 F3000',
 ]);
 
-$('levelXY1090').onclick = () => sendLevelingSequence('Move to Left Back', [
+$('levelBackLeft').onclick = () => sendLevelingSequence('Move to Left Back', [
   'G90',
   'G1 Z45 F900',
   'G1 X0 Y100 F3000',
 ]);
 
-$('levelXY9090').onclick = () => sendLevelingSequence('Move to Right Back', [
+$('levelBackRight').onclick = () => sendLevelingSequence('Move to Right Back', [
   'G90',
   'G1 Z45 F900',
   'G1 X100 Y100 F3000',
 ]);
 
-
 $('initUart').onclick = () => post('/api/init');
 $('lightOn').onclick = () => post('/api/light?value=255');
 $('lightOff').onclick = () => post('/api/light?value=0');
 
-updateDropZoneDisplay();
-updateAllButtons({ state: 'unknown' });
-
 async function pollLoop() {
-  await refresh();
-  await reloadLogs();
+  if (!setupRunning) {
+    await refresh();
+    await reloadLogs();
+  }
   setTimeout(pollLoop, 2000);
 }
 
-pollLoop();
+async function initApp() {
+  const wailsApp = window.go?.main?.App;
+  let hasSavedConfig = false;
+
+  if (wailsApp?.GetConfig) {
+    try {
+      const resp = await wailsApp.GetConfig();
+      appConfig = resp.config || appConfig;
+      configFilePath = resp.config_path || '';
+      apiBase = resp.api_base || computeApiBaseFromConfig(appConfig);
+      hasSavedConfig = Boolean(resp.configured);
+    } catch (_) {
+      // Use default config if reading config.json failed
+    }
+  }
+
+  syncFormFromConfig();
+  updateDropZoneDisplay();
+  updateAllButtons({ state: 'unknown' });
+
+  // Check if printer agent is already online
+  const current = await refresh();
+  if (current && uartConnected) {
+    await reloadLogs();
+    setTimeout(pollLoop, 2000);
+    return;
+  }
+
+  // Run automatic ADB + agent setup when configured
+  if (wailsApp?.ConnectAndPrepare && appConfig.auto_connect && (appConfig.adb_target || hasSavedConfig)) {
+    await runSetup(false);
+  }
+
+  setTimeout(pollLoop, 2000);
+}
+
+initApp();

@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	stdruntime "runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wailsapp/wails/v2/pkg/runtime"
@@ -18,6 +20,10 @@ import (
 // App struct
 type App struct {
 	ctx context.Context
+
+	setupMu     sync.Mutex
+	setupCancel context.CancelFunc
+	runningMu   sync.Mutex
 }
 
 // SelectedGcode represents a selected .gcode file and its parent directory
@@ -32,10 +38,88 @@ func NewApp() *App {
 	return &App{}
 }
 
-// startup is called when the app starts. The context is saved
-// so we can call the runtime methods
+// startup is called when the app starts.
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
+}
+
+// shutdown cancels any ongoing setup process when closing the app.
+func (a *App) shutdown(_ context.Context) {
+	a.CancelSetup()
+}
+
+// GetConfig loads the saved AppConfig (or defaults if not yet saved).
+func (a *App) GetConfig() (ConfigResponse, error) {
+	cfg, exists, path, err := loadAppConfig()
+	resp := ConfigResponse{
+		Config:     cfg,
+		ConfigPath: path,
+		APIBase:    effectiveAPIBase(cfg),
+		Platform:   stdruntime.GOOS,
+		Configured: exists,
+	}
+	return resp, err
+}
+
+// SaveConfig validates and saves AppConfig to disk.
+func (a *App) SaveConfig(cfg AppConfig) (ConfigResponse, error) {
+	saved, path, err := saveAppConfig(cfg)
+	resp := ConfigResponse{
+		Config:     saved,
+		ConfigPath: path,
+		APIBase:    effectiveAPIBase(saved),
+		Platform:   stdruntime.GOOS,
+		Configured: err == nil,
+	}
+	return resp, err
+}
+
+// ConnectAndPrepare runs the full ADB connect + kokoni_launcher startup + port-forward + readiness check.
+func (a *App) ConnectAndPrepare(forceRestart bool) SetupResult {
+	if !a.runningMu.TryLock() {
+		return SetupResult{
+			Success: false,
+			Message: "Connection setup is already in progress.",
+		}
+	}
+	defer a.runningMu.Unlock()
+
+	cfg, _, _, err := loadAppConfig()
+	if err != nil {
+		return SetupResult{
+			Success: false,
+			Message: fmt.Sprintf("Failed to load config: %v", err),
+		}
+	}
+
+	parent := a.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	runCtx, cancel := context.WithCancel(parent)
+
+	a.setupMu.Lock()
+	a.setupCancel = cancel
+	a.setupMu.Unlock()
+
+	defer func() {
+		cancel()
+		a.setupMu.Lock()
+		a.setupCancel = nil
+		a.setupMu.Unlock()
+	}()
+
+	return a.runConnectSequence(runCtx, cfg, forceRestart)
+}
+
+// CancelSetup aborts an ongoing ConnectAndPrepare call.
+func (a *App) CancelSetup() {
+	a.setupMu.Lock()
+	cancel := a.setupCancel
+	a.setupMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // resolveValidDir returns defaultDir if it exists and is a directory, otherwise empty string
@@ -88,6 +172,29 @@ func (a *App) SelectGcodeDirectory(defaultDir string) (string, error) {
 	return runtime.OpenDirectoryDialog(a.ctx, opts)
 }
 
+// SelectADBExecutable opens a native file dialog for picking the adb / adb.exe binary
+func (a *App) SelectADBExecutable(currentPath string) (string, error) {
+	dir := ""
+	currentPath = strings.TrimSpace(currentPath)
+	if currentPath != "" && currentPath != "adb" && currentPath != "adb.exe" {
+		dir = resolveValidDir(filepath.Dir(currentPath))
+	}
+
+	opts := runtime.OpenDialogOptions{
+		Title:            "Select ADB Executable",
+		DefaultDirectory: dir,
+	}
+	if stdruntime.GOOS == "windows" {
+		opts.Filters = []runtime.FileFilter{
+			{
+				DisplayName: "Executable (*.exe)",
+				Pattern:     "*.exe",
+			},
+		}
+	}
+	return runtime.OpenFileDialog(a.ctx, opts)
+}
+
 // UploadGcodePath uploads a local .gcode file from disk directly to the agent API
 func (a *App) UploadGcodePath(apiBase string, filePath string) (string, error) {
 	if !strings.HasSuffix(strings.ToLower(filePath), ".gcode") {
@@ -138,9 +245,4 @@ func (a *App) UploadGcodePath(apiBase string, filePath string) (string, error) {
 	}
 
 	return respText, nil
-}
-
-// Greet returns a greeting for the given name
-func (a *App) Greet(name string) string {
-	return fmt.Sprintf("Hello %s, It's show time!", name)
 }
