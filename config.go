@@ -176,6 +176,21 @@ func resolveADBExecutable(configured string) (string, error) {
 	}
 
 	var candidates []string
+	if exePath, err := os.Executable(); err == nil && exePath != "" {
+		exeDir := filepath.Dir(exePath)
+		if runtime.GOOS == "windows" {
+			candidates = append(candidates,
+				filepath.Join(exeDir, "adb.exe"),
+				filepath.Join(exeDir, "platform-tools", "adb.exe"),
+			)
+		} else {
+			candidates = append(candidates,
+				filepath.Join(exeDir, "adb"),
+				filepath.Join(exeDir, "platform-tools", "adb"),
+			)
+		}
+	}
+
 	if runtime.GOOS == "windows" {
 		if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
 			candidates = append(candidates,
