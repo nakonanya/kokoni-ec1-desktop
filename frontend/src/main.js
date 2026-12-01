@@ -15,6 +15,9 @@ let appConfig = {
 };
 
 let configFilePath = '';
+let embeddedServerVersion = '';
+let currentNozzleTemp = null;
+let currentTargetTemp = null;
 let apiBase = API_DEFAULT;
 let lastGcodeDir = localStorage.getItem('kokoni_gcode_last_dir') || '';
 
@@ -49,7 +52,7 @@ document.querySelector('#app').innerHTML = `
     <section class="panel setup-card" id="setupCard">
       <div class="panel-head">
         <h2>Printer Connection</h2>
-        <span class="panel-meta" id="setupModeHint">ADB Auto-Setup</span>
+        <span class="panel-meta" id="setupModeHint">Built-in Server · ADB Auto-Setup</span>
       </div>
 
       <div class="row setup-row">
@@ -266,6 +269,7 @@ document.querySelector('#app').innerHTML = `
             <button id="saveCfgBtn" type="button">Save Settings</button>
             <button id="saveAndConnectBtn" class="primary" type="button">Save &amp; Connect</button>
             <button id="forceRestartAgentBtn" class="danger" type="button">Force Restart Agent</button>
+            <button id="reinstallServerBtn" class="danger" type="button">Reinstall Built-in Server</button>
             <button id="refresh" type="button">Refresh Telemetry</button>
           </div>
 
@@ -476,6 +480,7 @@ function updatePrinterButtons() {
   const active = isJobActiveState(currentJobState);
   const prepareBtn = $('printerPrepareBtn');
   const forceRestartBtn = $('forceRestartAgentBtn');
+  const reinstallServerBtn = $('reinstallServerBtn');
   const saveAndConnectBtn = $('saveAndConnectBtn');
   const initUart = $('initUart');
   const lightOn = $('lightOn');
@@ -483,6 +488,7 @@ function updatePrinterButtons() {
 
   if (prepareBtn) prepareBtn.disabled = active || isBusy || setupRunning;
   if (forceRestartBtn) forceRestartBtn.disabled = active || isBusy || setupRunning;
+  if (reinstallServerBtn) reinstallServerBtn.disabled = active || isBusy || setupRunning;
   if (saveAndConnectBtn) saveAndConnectBtn.disabled = active || isBusy || setupRunning;
   if (initUart) initUart.disabled = !isOnline || active || isBusy || setupRunning;
   if (lightOn) lightOn.disabled = !isOnline || !uartConnected || isBusy || setupRunning;
@@ -523,6 +529,16 @@ function jobStateSymbol(state) {
   }
 }
 
+function fmtDurationShort(sec) {
+  const n = Number(sec || 0);
+  if (!n || n <= 0) return '';
+  const h = Math.floor(n / 3600);
+  const m = Math.round((n % 3600) / 60);
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m`;
+  return `${Math.round(n)}s`;
+}
+
 function renderJob(job) {
   const summary = job.summary || {};
   const pct = job.progress_pct || 0;
@@ -542,6 +558,19 @@ function renderJob(job) {
     ? `<div class="warnings">${visibleWarnings.map((w) => `<div><span class="warn-tag">▲ WARN</span>${escapeHtml(w)}</div>`).join('')}</div>`
     : ``;
 
+  const errorHtml = job.error
+    ? `<div class="job-error"><span class="err-tag">✕ ERROR</span>${escapeHtml(job.error)}</div>`
+    : ``;
+
+  const metaParts = [];
+  const est = fmtDurationShort(summary.estimated_time_sec);
+  if (est) metaParts.push(`Est. ${est}`);
+  if (summary.layer_count > 0) metaParts.push(`${summary.layer_count} layers`);
+  if (summary.filament_mm > 0) metaParts.push(`${(summary.filament_mm / 1000).toFixed(2)}m filament`);
+  const metaHtml = metaParts.length
+    ? `<div class="job-summary-meta mono">${escapeHtml(metaParts.join(' · '))}</div>`
+    : ``;
+
   const curLine = Number(job.current_line || 0).toLocaleString('en-US');
   const totLine = Number(job.total_lines || 0).toLocaleString('en-US');
 
@@ -550,6 +579,8 @@ function renderJob(job) {
       <span class="job-filename mono">${escapeHtml(job.file_name || 'No G-code loaded')}</span>
       <span class="state ${stateClass}">${escapeHtml(stateLabel)}</span>
     </div>
+
+    ${metaHtml}
 
     <div class="job-metrics">
       <span class="job-pct mono">${pct}%</span>
@@ -560,6 +591,7 @@ function renderJob(job) {
       <div class="progress-bar" style="width:${Math.max(0, Math.min(100, pct))}%"></div>
     </div>
 
+    ${errorHtml}
     ${warningHtml}
   `;
 }
@@ -582,12 +614,22 @@ async function refresh() {
     uartConnected = status?.uart_connected !== false;
     currentJobState = job?.state || 'unknown';
 
+    const hasNozzle = typeof status?.nozzle_temp === 'number' && status.nozzle_temp > 0;
+    currentNozzleTemp = hasNozzle ? status.nozzle_temp : null;
+    currentTargetTemp = typeof status?.target_temp === 'number' ? status.target_temp : null;
+
     if (uartConnected) {
       setupLastError = '';
     }
 
     if (!uartConnected || isJobActiveState(currentJobState)) {
       filamentHot = false;
+    } else if (currentNozzleTemp !== null) {
+      if (currentNozzleTemp >= 180) {
+        filamentHot = true;
+      } else if (currentNozzleTemp < 170 && (currentTargetTemp === null || currentTargetTemp < 170)) {
+        filamentHot = false;
+      }
     }
 
     $('statusBox').textContent = pretty(status);
@@ -608,6 +650,8 @@ async function refresh() {
     isOnline = false;
     uartConnected = false;
     currentJobState = 'unknown';
+    currentNozzleTemp = null;
+    currentTargetTemp = null;
     filamentHot = false;
 
     $('statusBox').textContent = String(err.message || err);
@@ -637,7 +681,10 @@ async function reloadLogs() {
   }
 }
 
-async function runSetup(forceRestart = false) {
+async function runSetup(options = false) {
+  const forceRestart = typeof options === 'object' ? Boolean(options.forceRestart) : Boolean(options);
+  const forceReinstall = typeof options === 'object' ? Boolean(options.forceReinstall) : false;
+
   const wailsApp = window.go?.main?.App;
   if (!wailsApp?.ConnectAndPrepare) {
     $('setupStatusText').textContent = 'ADB auto-setup requires the Wails desktop runtime.';
@@ -652,14 +699,20 @@ async function runSetup(forceRestart = false) {
   $('setupDiagBox').textContent = '';
   $('setupStatusDetail').hidden = true;
   $('setupStatusDetail').textContent = '';
-  $('setupStatusText').textContent = forceRestart
-    ? 'Restarting printer agent via ADB...'
-    : 'Starting connection setup...';
+  if (forceReinstall) {
+    $('setupStatusText').textContent = 'Installing built-in server onto printer...';
+  } else if (forceRestart) {
+    $('setupStatusText').textContent = 'Restarting printer agent via ADB...';
+  } else {
+    $('setupStatusText').textContent = 'Starting connection & server check...';
+  }
   setConn('connecting', 'connecting...');
   updateAllButtons({ state: currentJobState });
 
   try {
-    const res = await wailsApp.ConnectAndPrepare(Boolean(forceRestart));
+    const res = forceReinstall && wailsApp.ReinstallServer
+      ? await wailsApp.ReinstallServer()
+      : await wailsApp.ConnectAndPrepare(forceRestart);
     if (res?.api_base) {
       apiBase = res.api_base;
     }
@@ -742,14 +795,23 @@ function updateFilamentButtons() {
 
   const badge = $('filamentBadge');
   if (badge) {
+    const tempStr = currentNozzleTemp !== null
+      ? (currentTargetTemp && currentTargetTemp > 0
+          ? `${currentNozzleTemp.toFixed(1)} / ${Math.round(currentTargetTemp)}°C`
+          : `${currentNozzleTemp.toFixed(1)}°C`)
+      : '';
+
     if (active) {
-      badge.textContent = '■ LOCKED';
+      badge.textContent = tempStr ? `■ ${tempStr}` : '■ LOCKED';
       badge.className = 'thermal-tag locked';
     } else if (filamentHot) {
-      badge.textContent = '▲ 200°C HOT';
+      badge.textContent = tempStr ? `▲ ${tempStr} HOT` : '▲ 200°C HOT';
       badge.className = 'thermal-tag hot';
+    } else if (currentTargetTemp && currentTargetTemp >= 180) {
+      badge.textContent = tempStr ? `◎ ${tempStr}` : '◎ HEATING';
+      badge.className = 'thermal-tag heating';
     } else {
-      badge.textContent = '○ COLD';
+      badge.textContent = tempStr ? `○ ${tempStr}` : '○ COLD';
       badge.className = 'thermal-tag';
     }
   }
@@ -1050,7 +1112,23 @@ $('forceRestartAgentBtn').onclick = async () => {
 
   try {
     await persistConfig(readConfigFromForm());
-    await runSetup(true);
+    await runSetup({ forceRestart: true });
+  } catch (err) {
+    $('cfgSaveStatus').textContent = String(err?.message || err);
+  }
+};
+
+$('reinstallServerBtn').onclick = async () => {
+  if (isJobActiveState(currentJobState)) {
+    alert('Cannot reinstall server while a print job is active.');
+    return;
+  }
+  const ok = confirm('Push and reinstall built-in server into /system/bin on the printer?');
+  if (!ok) return;
+
+  try {
+    await persistConfig(readConfigFromForm());
+    await runSetup({ forceReinstall: true });
   } catch (err) {
     $('cfgSaveStatus').textContent = String(err?.message || err);
   }
@@ -1261,6 +1339,9 @@ async function initApp() {
       const resp = await wailsApp.GetConfig();
       appConfig = resp.config || appConfig;
       configFilePath = resp.config_path || '';
+      if (resp.embedded_server_version) {
+        embeddedServerVersion = resp.embedded_server_version;
+      }
       apiBase = resp.api_base || computeApiBaseFromConfig(appConfig);
       hasSavedConfig = Boolean(resp.configured);
     } catch (_) {
@@ -1272,9 +1353,13 @@ async function initApp() {
   updateDropZoneDisplay();
   updateAllButtons({ state: 'unknown' });
 
-  // Check if printer agent is already online
+  // Check if printer agent is already online & up-to-date (never interrupt an active print!)
   const current = await refresh();
-  if (current && uartConnected) {
+  if (
+    current &&
+    uartConnected &&
+    (isJobActiveState(current.job?.state) || !embeddedServerVersion || current.status?.version === embeddedServerVersion)
+  ) {
     await reloadLogs();
     setTimeout(pollLoop, 2000);
     return;

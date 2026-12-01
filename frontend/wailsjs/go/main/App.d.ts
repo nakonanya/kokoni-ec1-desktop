@@ -8,6 +8,8 @@ export function ConnectAndPrepare(arg1:boolean):Promise<main.SetupResult>;
 
 export function GetConfig():Promise<main.ConfigResponse>;
 
+export function ReinstallServer():Promise<main.SetupResult>;
+
 export function SaveConfig(arg1:main.AppConfig):Promise<main.ConfigResponse>;
 
 export function SelectADBExecutable(arg1:string):Promise<string>;

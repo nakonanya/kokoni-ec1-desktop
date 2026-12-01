@@ -52,11 +52,12 @@ func (a *App) shutdown(_ context.Context) {
 func (a *App) GetConfig() (ConfigResponse, error) {
 	cfg, exists, path, err := loadAppConfig()
 	resp := ConfigResponse{
-		Config:     cfg,
-		ConfigPath: path,
-		APIBase:    effectiveAPIBase(cfg),
-		Platform:   stdruntime.GOOS,
-		Configured: exists,
+		Config:                cfg,
+		ConfigPath:            path,
+		APIBase:               effectiveAPIBase(cfg),
+		Platform:              stdruntime.GOOS,
+		Configured:            exists,
+		EmbeddedServerVersion: embeddedServerVersion,
 	}
 	return resp, err
 }
@@ -65,17 +66,17 @@ func (a *App) GetConfig() (ConfigResponse, error) {
 func (a *App) SaveConfig(cfg AppConfig) (ConfigResponse, error) {
 	saved, path, err := saveAppConfig(cfg)
 	resp := ConfigResponse{
-		Config:     saved,
-		ConfigPath: path,
-		APIBase:    effectiveAPIBase(saved),
-		Platform:   stdruntime.GOOS,
-		Configured: err == nil,
+		Config:                saved,
+		ConfigPath:            path,
+		APIBase:               effectiveAPIBase(saved),
+		Platform:              stdruntime.GOOS,
+		Configured:            err == nil,
+		EmbeddedServerVersion: embeddedServerVersion,
 	}
 	return resp, err
 }
 
-// ConnectAndPrepare runs the full ADB connect + kokoni_launcher startup + port-forward + readiness check.
-func (a *App) ConnectAndPrepare(forceRestart bool) SetupResult {
+func (a *App) executeSetup(opts connectOptions) SetupResult {
 	if !a.runningMu.TryLock() {
 		return SetupResult{
 			Success: false,
@@ -109,7 +110,20 @@ func (a *App) ConnectAndPrepare(forceRestart bool) SetupResult {
 		a.setupMu.Unlock()
 	}()
 
-	return a.runConnectSequence(runCtx, cfg, forceRestart)
+	return a.runConnectSequence(runCtx, cfg, opts)
+}
+
+// ConnectAndPrepare runs ADB connect + auto-install/upgrade server if needed + start + port-forward + readiness check.
+func (a *App) ConnectAndPrepare(forceRestart bool) SetupResult {
+	return a.executeSetup(connectOptions{ForceRestart: forceRestart})
+}
+
+// ReinstallServer forces pushing and reinstalling the embedded server binaries onto the printer.
+func (a *App) ReinstallServer() SetupResult {
+	return a.executeSetup(connectOptions{
+		ForceRestart:   true,
+		ForceReinstall: true,
+	})
 }
 
 // CancelSetup aborts an ongoing ConnectAndPrepare call.

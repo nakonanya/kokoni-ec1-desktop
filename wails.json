@@ -11,7 +11,7 @@
   "info": {
     "companyName": "nakonanya",
     "productName": "KOKONI EC1 Controller",
-    "productVersion": "0.2.0",
+    "productVersion": "0.3.0",
     "copyright": "Copyright (c) nakonanya",
     "comments": "Desktop GUI controller for KOKONI EC1 3D printer"
   }

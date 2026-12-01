@@ -35,11 +35,12 @@ type AppConfig struct {
 
 // ConfigResponse bundles AppConfig with metadata useful for the frontend UI.
 type ConfigResponse struct {
-	Config     AppConfig `json:"config"`
-	ConfigPath string    `json:"config_path"`
-	APIBase    string    `json:"api_base"`
-	Platform   string    `json:"platform"`
-	Configured bool      `json:"configured"`
+	Config                AppConfig `json:"config"`
+	ConfigPath            string    `json:"config_path"`
+	APIBase               string    `json:"api_base"`
+	Platform              string    `json:"platform"`
+	Configured            bool      `json:"configured"`
+	EmbeddedServerVersion string    `json:"embedded_server_version"`
 }
 
 func defaultAppConfig() AppConfig {

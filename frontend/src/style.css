@@ -504,6 +504,12 @@ button.primary:disabled {
   color: var(--cud-vermilion-text);
 }
 
+.job-summary-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: -2px;
+}
+
 .job-metrics {
   display: flex;
   justify-content: space-between;
@@ -544,6 +550,29 @@ button.primary:disabled {
   );
   border-right: 2px solid #0f172a;
   transition: width 180ms ease;
+}
+
+.job-error {
+  border: 1px solid var(--cud-vermilion);
+  border-left-width: 4px;
+  background: #fff5f0;
+  color: var(--cud-vermilion-text);
+  border-radius: 4px;
+  padding: 7px 9px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.err-tag {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--cud-vermilion);
+  color: #ffffff;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 800;
 }
 
 .warnings {
@@ -694,6 +723,12 @@ pre {
   border-color: #d97706;
   color: #111827;
   font-weight: 800;
+}
+
+.thermal-tag.heating {
+  background: #fffbeb;
+  border: 1px dashed var(--cud-amber);
+  color: #92400e;
 }
 
 .thermal-tag.locked {

@@ -34,6 +34,7 @@ export namespace main {
 	    api_base: string;
 	    platform: string;
 	    configured: boolean;
+	    embedded_server_version: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new ConfigResponse(source);
@@ -46,6 +47,7 @@ export namespace main {
 	        this.api_base = source["api_base"];
 	        this.platform = source["platform"];
 	        this.configured = source["configured"];
+	        this.embedded_server_version = source["embedded_server_version"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {

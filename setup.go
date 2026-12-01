@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os/exec"
 	"strings"
@@ -20,7 +21,7 @@ type SetupProgress struct {
 	Detail  string `json:"detail"`
 }
 
-// SetupResult is returned when ConnectAndPrepare completes or fails.
+// SetupResult is returned when ConnectAndPrepare or ReinstallServer completes or fails.
 type SetupResult struct {
 	Success     bool   `json:"success"`
 	Cancelled   bool   `json:"cancelled"`
@@ -29,11 +30,24 @@ type SetupResult struct {
 	APIBase     string `json:"api_base"`
 }
 
+type connectOptions struct {
+	ForceRestart   bool
+	ForceReinstall bool
+}
+
 type agentStatusPayload struct {
 	Agent         string `json:"agent"`
 	State         string `json:"state"`
 	Printer       string `json:"printer"`
 	UARTConnected bool   `json:"uart_connected"`
+	Version       string `json:"version"`
+	Job           struct {
+		State string `json:"state"`
+	} `json:"job"`
+}
+
+func isJobStateActive(state string) bool {
+	return state == "printing" || state == "paused" || state == "pausing"
 }
 
 func validateRemotePath(p string) error {
@@ -63,6 +77,51 @@ func runADBTarget(ctx context.Context, adbBin string, target string, timeout tim
 	}
 	fullArgs = append(fullArgs, args...)
 	return runADBGlobal(ctx, adbBin, timeout, fullArgs...)
+}
+
+func hasExactLine(output, want string) bool {
+	for _, line := range strings.Split(output, "\n") {
+		if strings.TrimSpace(line) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// checkADBDeviceState runs "adb [-s target] get-state" capturing stdout separately from daemon stderr messages.
+func checkADBDeviceState(ctx context.Context, adbBin, target string, timeout time.Duration) (bool, string) {
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	args := make([]string, 0, 3)
+	if target != "" {
+		args = append(args, "-s", target)
+	}
+	args = append(args, "get-state")
+
+	cmd := exec.CommandContext(cctx, adbBin, args...)
+	configureCmdPlatform(cmd)
+
+	var stdout, stderr strings.Builder
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+
+	outStr := strings.TrimSpace(stdout.String())
+	errStr := strings.TrimSpace(stderr.String())
+	if err == nil && hasExactLine(outStr, "device") {
+		return true, "device"
+	}
+	if errStr != "" {
+		return false, errStr
+	}
+	if outStr != "" {
+		return false, outStr
+	}
+	if err != nil {
+		return false, err.Error()
+	}
+	return false, "unknown"
 }
 
 func probeAgentStatus(ctx context.Context, apiBase string, timeout time.Duration) (*agentStatusPayload, string, error) {
@@ -105,7 +164,6 @@ func isPrinterReady(st *agentStatusPayload) bool {
 	if st.Agent != "running" || !st.UARTConnected {
 		return false
 	}
-	// Accept "ready" as well as active states (e.g. reconnecting during an ongoing print)
 	return st.Printer == "ready" || st.Printer != ""
 }
 
@@ -131,6 +189,74 @@ func (a *App) emitSetupProgress(step, message, detail string) {
 	})
 }
 
+func checkInstalledServerUpToDate(ctx context.Context, adbBin, target, launcherPath string) bool {
+	checkCmd := fmt.Sprintf("su -c '%s version 2>/dev/null && /system/bin/kokoni_web --version 2>/dev/null'", launcherPath)
+	out, err := runADBTarget(ctx, adbBin, target, 6*time.Second, "shell", checkCmd)
+	if err != nil {
+		return false
+	}
+	wantLauncher := "kokoni_launcher " + embeddedServerVersion
+	wantWeb := "kokoni_web " + embeddedServerVersion
+	return strings.Contains(out, wantLauncher) && strings.Contains(out, wantWeb)
+}
+
+func (a *App) deployEmbeddedServer(ctx context.Context, adbBin, target string, cfg AppConfig) error {
+	a.emitSetupProgress("deploy", "Extracting built-in server...", "")
+	extracted, err := extractEmbeddedServer()
+	if err != nil {
+		return err
+	}
+	defer extracted.Cleanup()
+
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	a.emitSetupProgress("deploy", "Uploading kokoni_web to printer...", "")
+	if out, err := runADBTarget(ctx, adbBin, target, 60*time.Second, "push", extracted.WebPath, "/data/local/tmp/kokoni_web"); err != nil {
+		return fmt.Errorf("adb push kokoni_web failed: %v (%s)", err, out)
+	}
+
+	a.emitSetupProgress("deploy", "Uploading kokoni_launcher to printer...", "")
+	if out, err := runADBTarget(ctx, adbBin, target, 30*time.Second, "push", extracted.LauncherPath, "/data/local/tmp/kokoni_launcher"); err != nil {
+		return fmt.Errorf("adb push kokoni_launcher failed: %v (%s)", err, out)
+	}
+
+	a.emitSetupProgress("deploy", "Stopping stock app & previous agent...", "")
+	_, _ = runADBTarget(ctx, adbBin, target, 10*time.Second, "shell",
+		"su -c 'pm disable com.dq.printer >/dev/null 2>&1 || true; am force-stop com.dq.printer >/dev/null 2>&1 || true'")
+	_, _ = runADBTarget(ctx, adbBin, target, 10*time.Second, "shell",
+		fmt.Sprintf("su -c '%s stop >/dev/null 2>&1 || pkill kokoni_web >/dev/null 2>&1 || true'", cfg.LauncherPath))
+	if err := sleepWithContext(ctx, time.Second); err != nil {
+		return err
+	}
+
+	a.emitSetupProgress("deploy", "Installing server binaries into /system/bin...", "")
+	installCmd := fmt.Sprintf(
+		"su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount /system /system) && "+
+			"cat /data/local/tmp/kokoni_web > /system/bin/kokoni_web && "+
+			"chmod 755 /system/bin/kokoni_web && "+
+			"(chcon u:object_r:system_file:s0 /system/bin/kokoni_web 2>/dev/null || true) && "+
+			"cat /data/local/tmp/kokoni_launcher > %s && "+
+			"chmod 755 %s && "+
+			"(chcon u:object_r:system_file:s0 %s 2>/dev/null || true) && "+
+			"rm -f /data/local/tmp/kokoni_web /data/local/tmp/kokoni_launcher && "+
+			"mkdir -p %s/jobs/uploaded && "+
+			"chmod -R 777 %s && "+
+			"(mount -o ro,remount /system 2>/dev/null || mount -o ro,remount /system /system || true)'",
+		cfg.LauncherPath, cfg.LauncherPath, cfg.LauncherPath, cfg.AgentDir, cfg.AgentDir,
+	)
+	if out, err := runADBTarget(ctx, adbBin, target, 25*time.Second, "shell", installCmd); err != nil {
+		return fmt.Errorf("install to /system/bin failed: %v (%s)", err, out)
+	}
+
+	if !checkInstalledServerUpToDate(ctx, adbBin, target, cfg.LauncherPath) {
+		return fmt.Errorf("server binary verification failed after install")
+	}
+
+	return nil
+}
+
 func collectDiagnostics(ctx context.Context, adbBin string, cfg AppConfig, apiBase string) string {
 	var b strings.Builder
 
@@ -139,6 +265,14 @@ func collectDiagnostics(ctx context.Context, adbBin string, cfg AppConfig, apiBa
 		b.WriteString(raw + "\n")
 	} else {
 		b.WriteString(fmt.Sprintf("request failed: %v\n", err))
+	}
+
+	b.WriteString("\n=== installed server version ===\n")
+	verCmd := fmt.Sprintf("su -c '%s version 2>&1; /system/bin/kokoni_web --version 2>&1'", cfg.LauncherPath)
+	if out, err := runADBTarget(ctx, adbBin, cfg.ADBTarget, 5*time.Second, "shell", verCmd); out != "" {
+		b.WriteString(out + "\n")
+	} else if err != nil {
+		b.WriteString(err.Error() + "\n")
 	}
 
 	b.WriteString("\n=== launcher status ===\n")
@@ -165,7 +299,7 @@ func collectDiagnostics(ctx context.Context, adbBin string, cfg AppConfig, apiBa
 	return strings.TrimSpace(b.String())
 }
 
-func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, forceRestart bool) SetupResult {
+func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, opts connectOptions) SetupResult {
 	cfg = normalizeConfig(cfg)
 	apiBase := effectiveAPIBase(cfg)
 
@@ -176,17 +310,34 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, forceRestar
 		return SetupResult{Success: false, Message: err.Error(), APIBase: apiBase}
 	}
 
-	// 0. Quick check: if already reachable and ready (and not forcing restart), finish immediately.
-	if !forceRestart {
+	// 0. Quick check: if already reachable and ready (and not forcing restart/reinstall).
+	if !opts.ForceRestart && !opts.ForceReinstall {
 		a.emitSetupProgress("check", "Checking existing agent connection...", "")
 		if st, _, err := probeAgentStatus(ctx, apiBase, 1500*time.Millisecond); err == nil && isPrinterReady(st) {
-			msg := "Printer is already connected and ready."
-			a.emitSetupProgress("done", msg, "")
-			return SetupResult{Success: true, Message: msg, APIBase: apiBase}
+			if isJobStateActive(st.Job.State) {
+				msg := "Connected to active print session."
+				a.emitSetupProgress("done", msg, "")
+				return SetupResult{Success: true, Message: msg, APIBase: apiBase}
+			}
+			if st.Version == embeddedServerVersion {
+				msg := "Printer is already connected and ready."
+				a.emitSetupProgress("done", msg, "")
+				return SetupResult{Success: true, Message: msg, APIBase: apiBase}
+			}
 		}
 	}
 
-	// If CustomAPIBase points to a direct remote host (not 127.0.0.1 / localhost), ADB is not needed unless forced.
+	// Safety guard: never allow forced restart/reinstall if an active print job is currently reachable.
+	if opts.ForceRestart || opts.ForceReinstall {
+		if st, _, err := probeAgentStatus(ctx, apiBase, 1500*time.Millisecond); err == nil && isJobStateActive(st.Job.State) {
+			return SetupResult{
+				Success: false,
+				Message: "Cannot restart or reinstall server while a print job is active.",
+				APIBase: apiBase,
+			}
+		}
+	}
+
 	if cfg.CustomAPIBase != "" && !strings.Contains(cfg.CustomAPIBase, "127.0.0.1") && !strings.Contains(cfg.CustomAPIBase, "localhost") && cfg.ADBTarget == "" {
 		return SetupResult{
 			Success: false,
@@ -206,30 +357,80 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, forceRestar
 	isWifi := strings.Contains(target, ":")
 
 	if isWifi {
-		for i := 1; i <= 20; i++ {
+		const maxAttempts = 30
+		for i := 1; i <= maxAttempts; i++ {
 			if ctx.Err() != nil {
 				return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
 			}
-			a.emitSetupProgress("adb", fmt.Sprintf("Connecting Wi-Fi ADB: %s (%d/20)...", target, i), "")
-			connOut, _ := runADBGlobal(ctx, adbBin, 5*time.Second, "connect", target)
-			state, stateErr := runADBTarget(ctx, adbBin, target, 4*time.Second, "get-state")
-			if stateErr == nil && state == "device" {
+			a.emitSetupProgress("adb", fmt.Sprintf("Waiting for printer Wi-Fi ADB: %s (%d/%d)...", target, i, maxAttempts), "")
+
+			// Fast 1.2s TCP pre-probe so unreachable IPs during printer boot never freeze `adb connect`.
+			dialer := net.Dialer{Timeout: 1200 * time.Millisecond}
+			tcpConn, dialErr := dialer.DialContext(ctx, "tcp", target)
+			if dialErr != nil {
+				if i == maxAttempts {
+					errText := dialErr.Error()
+					msg := fmt.Sprintf("No response from %s (check printer power / Wi-Fi / IP address)", target)
+					if strings.Contains(strings.ToLower(errText), "refused") {
+						msg = fmt.Sprintf("Printer at %s refused port 5555 (enable Wi-Fi ADB via USB: adb tcpip 5555)", target)
+					}
+					return SetupResult{
+						Success:     false,
+						Message:     msg,
+						Diagnostics: fmt.Sprintf("TCP %s: %s", target, errText),
+						APIBase:     apiBase,
+					}
+				}
+				if err := sleepWithContext(ctx, 800*time.Millisecond); err != nil {
+					return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
+				}
+				continue
+			}
+			_ = tcpConn.Close()
+
+			// TCP port 5555 is open and reachable; run adb connect.
+			connOut, connErr := runADBGlobal(ctx, adbBin, 5*time.Second, "connect", target)
+			if connOut == "" && connErr != nil {
+				connOut = connErr.Error()
+			}
+
+			if ok, _ := checkADBDeviceState(ctx, adbBin, target, 3*time.Second); ok {
 				break
 			}
-			if i == 20 {
-				detail := connOut
-				if stateErr != nil && detail == "" {
-					detail = stateErr.Error()
+
+			if err := sleepWithContext(ctx, 800*time.Millisecond); err != nil {
+				return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
+			}
+
+			ok, stateDetail := checkADBDeviceState(ctx, adbBin, target, 3*time.Second)
+			if ok {
+				break
+			}
+
+			if strings.Contains(connOut, "already connected") || strings.Contains(stateDetail, "offline") {
+				_, _ = runADBGlobal(ctx, adbBin, 3*time.Second, "disconnect", target)
+				_ = sleepWithContext(ctx, 300*time.Millisecond)
+			}
+
+			if i == maxAttempts {
+				devsOut, _ := runADBGlobal(ctx, adbBin, 4*time.Second, "devices", "-l")
+				var diagParts []string
+				if connOut != "" {
+					diagParts = append(diagParts, "connect: "+connOut)
 				}
+				if stateDetail != "" {
+					diagParts = append(diagParts, "get-state: "+stateDetail)
+				}
+				if devsOut != "" {
+					diagParts = append(diagParts, "\n=== adb devices -l ===\n"+devsOut)
+				}
+				msg := fmt.Sprintf("Wi-Fi ADB offline at %s (if ADB is also running on Windows/WSL simultaneously, run 'adb kill-server' on the other side)", target)
 				return SetupResult{
 					Success:     false,
-					Message:     fmt.Sprintf("Wi-Fi ADB not ready: %s", target),
-					Diagnostics: detail,
+					Message:     msg,
+					Diagnostics: strings.Join(diagParts, "\n"),
 					APIBase:     apiBase,
 				}
-			}
-			if err := sleepWithContext(ctx, time.Second); err != nil {
-				return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
 			}
 		}
 	} else {
@@ -242,19 +443,15 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, forceRestar
 				label = target
 			}
 			a.emitSetupProgress("adb", fmt.Sprintf("Checking %s (%d/10)...", label, i), "")
-			state, stateErr := runADBTarget(ctx, adbBin, target, 4*time.Second, "get-state")
-			if stateErr == nil && state == "device" {
+			ok, stateDetail := checkADBDeviceState(ctx, adbBin, target, 4*time.Second)
+			if ok {
 				break
 			}
 			if i == 10 {
-				detail := ""
-				if stateErr != nil {
-					detail = stateErr.Error()
-				}
 				return SetupResult{
 					Success:     false,
 					Message:     "ADB device not found. Set Printer IP (e.g. 192.168.1.50:5555) or connect USB.",
-					Diagnostics: detail,
+					Diagnostics: stateDetail,
 					APIBase:     apiBase,
 				}
 			}
@@ -268,19 +465,36 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, forceRestar
 	remoteSpec := fmt.Sprintf("tcp:%d", cfg.RemotePort)
 
 	// 3. Non-disruptive reconnect check: forward port first and check if kokoni_agent is already running.
-	// This avoids restarting the agent or truncating logs if reconnecting mid-print.
-	if !forceRestart {
+	if !opts.ForceRestart && !opts.ForceReinstall {
 		a.emitSetupProgress("forward", fmt.Sprintf("Checking existing agent via port forward (%d -> %d)...", cfg.LocalPort, cfg.RemotePort), "")
 		if _, ferr := runADBTarget(ctx, adbBin, target, 5*time.Second, "forward", localSpec, remoteSpec); ferr == nil {
 			if st, _, serr := probeAgentStatus(ctx, apiBase, 2*time.Second); serr == nil && isPrinterReady(st) {
-				msg := "Reconnected to running KOKONI agent."
-				a.emitSetupProgress("done", msg, "")
-				return SetupResult{Success: true, Message: msg, APIBase: apiBase}
+				if isJobStateActive(st.Job.State) {
+					msg := "Reconnected to active print session."
+					a.emitSetupProgress("done", msg, "")
+					return SetupResult{Success: true, Message: msg, APIBase: apiBase}
+				}
+				if st.Version == embeddedServerVersion {
+					msg := "Reconnected to running KOKONI agent."
+					a.emitSetupProgress("done", msg, "")
+					return SetupResult{Success: true, Message: msg, APIBase: apiBase}
+				}
+			}
+		}
+	} else {
+		// Even on force restart/reinstall, double-check via temporary port forward that no print job is active on the printer!
+		if _, ferr := runADBTarget(ctx, adbBin, target, 5*time.Second, "forward", localSpec, remoteSpec); ferr == nil {
+			if st, _, serr := probeAgentStatus(ctx, apiBase, 1500*time.Millisecond); serr == nil && isJobStateActive(st.Job.State) {
+				return SetupResult{
+					Success: false,
+					Message: "Cannot restart or reinstall server while a print job is active on the printer.",
+					APIBase: apiBase,
+				}
 			}
 		}
 	}
 
-	// 4. Full startup sequence (matches kokoni-ec1-server/scripts/run.sh).
+	// 4. ADB root & SELinux permissive.
 	if ctx.Err() != nil {
 		return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
 	}
@@ -289,22 +503,60 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, forceRestar
 	_, _ = runADBTarget(ctx, adbBin, target, 8*time.Second, "root")
 
 	// adb root may restart adbd and momentarily drop Wi-Fi ADB; ensure device is back online.
-	for i := 1; i <= 8; i++ {
+	for i := 1; i <= 10; i++ {
 		if ctx.Err() != nil {
 			return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
 		}
+		var connOut string
 		if isWifi {
-			_, _ = runADBGlobal(ctx, adbBin, 4*time.Second, "connect", target)
+			connOut, _ = runADBGlobal(ctx, adbBin, 4*time.Second, "connect", target)
 		}
-		if state, serr := runADBTarget(ctx, adbBin, target, 4*time.Second, "get-state"); serr == nil && state == "device" {
+		if ok, _ := checkADBDeviceState(ctx, adbBin, target, 4*time.Second); ok {
 			break
 		}
 		_ = sleepWithContext(ctx, time.Second)
+		ok, stateDetail := checkADBDeviceState(ctx, adbBin, target, 4*time.Second)
+		if ok {
+			break
+		}
+		if isWifi && (strings.Contains(connOut, "already connected") || strings.Contains(stateDetail, "offline")) {
+			_, _ = runADBGlobal(ctx, adbBin, 4*time.Second, "disconnect", target)
+			_ = sleepWithContext(ctx, 300*time.Millisecond)
+		}
 	}
 
 	_, _ = runADBTarget(ctx, adbBin, target, 5*time.Second, "shell", "setenforce 0")
 
-	a.emitSetupProgress("prepare", "Preparing agent workspace & cleaning log...", "")
+	// 5. Check whether server binaries need to be installed or updated on the printer.
+	needsDeploy := opts.ForceReinstall
+	if !needsDeploy {
+		a.emitSetupProgress("check_server", "Checking printer server installation...", "")
+		if !checkInstalledServerUpToDate(ctx, adbBin, target, cfg.LauncherPath) {
+			needsDeploy = true
+		}
+	}
+
+	if needsDeploy {
+		if err := a.deployEmbeddedServer(ctx, adbBin, target, cfg); err != nil {
+			if ctx.Err() != nil {
+				return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
+			}
+			diagCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			return SetupResult{
+				Success:     false,
+				Message:     fmt.Sprintf("Failed to install server on printer: %v", err),
+				Diagnostics: collectDiagnostics(diagCtx, adbBin, cfg, apiBase),
+				APIBase:     apiBase,
+			}
+		}
+	} else if opts.ForceRestart {
+		a.emitSetupProgress("stop", "Stopping running kokoni_agent...", "")
+		_, _ = runADBTarget(ctx, adbBin, target, 10*time.Second, "shell", fmt.Sprintf("su -c '%s stop >/dev/null 2>&1 || true'", cfg.LauncherPath))
+	}
+
+	// 6. Prepare workspace & start launcher.
+	a.emitSetupProgress("prepare", "Preparing agent workspace...", "")
 	prepCmds := []string{
 		fmt.Sprintf("su -c 'mkdir -p %s/jobs/uploaded'", cfg.AgentDir),
 		fmt.Sprintf("su -c 'chmod -R 777 %s'", cfg.AgentDir),
@@ -342,24 +594,27 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, forceRestar
 		}
 	}
 
-	// 5. Wait up to 60 seconds for agent=="running", printer=="ready", uart_connected==true.
+	// 7. Wait up to 60 seconds for agent=="running", printer=="ready", uart_connected==true.
 	for i := 1; i <= 60; i++ {
 		if ctx.Err() != nil {
 			return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
 		}
-		st, raw, serr := probeAgentStatus(ctx, apiBase, 2*time.Second)
+		st, _, serr := probeAgentStatus(ctx, apiBase, 2*time.Second)
 		if serr == nil && st.Agent == "running" && st.Printer == "ready" && st.UARTConnected {
 			msg := "KOKONI printer is ready."
+			if needsDeploy {
+				msg = "Built-in server installed & KOKONI printer is ready."
+			}
 			a.emitSetupProgress("done", msg, "")
 			return SetupResult{Success: true, Message: msg, APIBase: apiBase}
 		}
-		a.emitSetupProgress("wait", fmt.Sprintf("Waiting for printer ready... (%d/60)", i), raw)
+		a.emitSetupProgress("wait", fmt.Sprintf("Waiting for printer ready... (%d/60)", i), "")
 		if err := sleepWithContext(ctx, time.Second); err != nil {
 			return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
 		}
 	}
 
-	// 6. Timeout diagnostics.
+	// 8. Timeout diagnostics.
 	diagCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
 	return SetupResult{
