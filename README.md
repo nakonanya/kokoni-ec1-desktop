@@ -1,5 +1,7 @@
 # kokoni-ec1-desktop
 
+<img width="2160" height="1440" alt="sukusyo" src="https://github.com/user-attachments/assets/a3ff8e84-37cf-4d8f-84c6-495479e640a4" />
+
 KOKONI EC1 3DプリンターをPCから操作するためのデスクトップGUIアプリケーションです。
 本アプリにはプリンター実機（Android基板）上で動作するHTTP制御エージェント（[`kokoni-ec1-server`](https://github.com/nakonanya/kokoni-ec1-server)）が内蔵されており、このデスクトップアプリ単体で実機へのサーバー自動導入・更新から日常の造形操作まで一括で完結します。
 
