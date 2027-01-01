@@ -146,7 +146,7 @@ sudo apt install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.0-de
 
 Wails CLIのインストールとフロントエンド依存関係の解決:
 ```bash
-go install [github.com/wailsapp/wails/v2/cmd/wails@v2.12.0](https://github.com/wailsapp/wails/v2/cmd/wails@v2.12.0)
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
 cd frontend
 npm install
 ```
@@ -156,7 +156,7 @@ npm install
 winget install GoLang.Go
 winget install OpenJS.NodeJS.LTS
 winget install Google.PlatformTools
-go install [github.com/wailsapp/wails/v2/cmd/wails@v2.12.0](https://github.com/wailsapp/wails/v2/cmd/wails@v2.12.0)
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
 ```
 
 ## ビルド・起動
