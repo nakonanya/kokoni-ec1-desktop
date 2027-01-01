@@ -21,18 +21,23 @@ You can download prebuilt executables for your OS directly from the GitHub [**Re
 3. Launch `kokoni-ec1-desktop.exe`.
    - *Note:* If Windows SmartScreen displays "Windows protected your PC" on first launch, click **More info** → **Run anyway**.
 
-### Linux / WSL (Ubuntu 24.04, etc.)
+### Linux / WSL (Ubuntu 24.04, Arch Linux, etc.)
 1. Install the required runtime packages and ADB:
    ```bash
+   # Ubuntu 24.04+
    sudo apt update
    sudo apt install -y android-tools-adb libgtk-3-0t64 libwebkit2gtk-4.1-0
+
+   # Arch Linux
+   sudo pacman -S --needed android-tools gtk3 webkit2gtk-4.1
    ```
    *(If `libwebkit2gtk-4.1-0` is not available on your distribution, such as Ubuntu 22.04 or earlier, please build from source using the instructions below.)*
-2. Download the Linux binary from Releases, grant execute permission, and run it:
+2. Download the Linux binary from Releases, place it in any folder (e.g., `~/Tools`), grant execute permission, and run it:
    ```bash
    chmod +x kokoni-ec1-desktop
    ./kokoni-ec1-desktop
    ```
+   *Note:* On first launch, the app automatically registers `~/.local/share/applications/kokoni-ec1.desktop` and its icon (`~/.local/share/icons/kokoni-ec1.png`) so the app icon appears properly on Wayland (KDE Plasma, GNOME, etc.) and in your desktop launcher. If you later move the binary to another folder, simply launch it once from the new location to update the launcher entry automatically.
 
 ## Prerequisites
 
@@ -67,6 +72,9 @@ Simply launch the application (`kokoni-ec1-desktop` / `kokoni-ec1-desktop.exe`) 
   - Assigning a static IP (DHCP reservation) to the printer on your router is recommended so the IP does not change after printer or router reboots.
 - **Changing the IP address or G-code folder later**:
   - Click the **Settings** button in the top-right corner (or open `Diagnostics & Configuration` → `Connection & Environment Settings` at the bottom), update the values, and click **Save & Connect** (or **Save Settings**).
+- **Manually reinstalling the built-in server or restarting the agent**:
+  - Open **Settings** in the top-right corner and click **Reinstall Built-in Server** (redeploys binaries into `/system/bin` and restarts the agent) or **Force Restart Agent** (clears logs and restarts the agent).
+  - Because the process automatically restarts the agent, refreshes port forwarding, and verifies UART readiness, **you do not need to reboot the printer or restart the desktop app afterwards** (these buttons are locked while a print job is active).
 - **ADB stuck on `offline` or `already connected` (multiple ADB connection conflict)**:
   - The printer's Android 5.1 `adbd` can **only maintain one Wi-Fi ADB connection (`:5555`) at a time**.
   - Connecting simultaneously from **both Windows (`adb.exe`) and WSL (Ubuntu `adb`)** on the same PC, or from multiple PCs, causes conflicts and puts the device in an `offline` state. Run `adb disconnect` or `adb kill-server` on the unused environment to release the connection.
@@ -102,8 +110,10 @@ Run the following ADB commands from your PC's terminal (PowerShell or Command Pr
 # For Wi-Fi connection (skip if connected directly via USB cable)
 adb connect <PRINTER_IP>:5555
 
-# 1. Stop the agent
-adb shell "su -c 'setenforce 0 2>/dev/null || true; /system/bin/kokoni_launcher stop 2>/dev/null || pkill kokoni_web 2>/dev/null || true'"
+# 1. Enable ADB root and stop the agent (reconnect Wi-Fi ADB if adbd restarts)
+adb root
+adb connect <PRINTER_IP>:5555
+adb shell "setenforce 0 2>/dev/null || true; su -c '/system/bin/kokoni_launcher stop 2>/dev/null || killall kokoni_web 2>/dev/null || pkill kokoni_web 2>/dev/null || true'"
 
 # 2. Remove the server binaries installed in /system/bin
 adb shell "su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount /system /system) && rm -f /system/bin/kokoni_web /system/bin/kokoni_launcher && (mount -o ro,remount /system 2>/dev/null || mount -o ro,remount /system /system || true)'"
@@ -124,6 +134,9 @@ Since no installer is used, simply delete the following:
 - The configuration folder:
   - **Windows:** `%AppData%\kokoni-ec1-desktop`
   - **Linux / WSL:** `~/.config/kokoni-ec1-desktop`
+- *(Linux only)* Auto-registered desktop entry and icons:
+  - `~/.local/share/applications/kokoni-ec1.desktop`
+  - `~/.local/share/icons/kokoni-ec1.png`, `~/.local/share/icons/hicolor/512x512/apps/kokoni-ec1.png`
 
 ## Development & Building
 
@@ -137,11 +150,15 @@ Supports Linux (including WSL) and Windows.
 - *(Linux only)* GTK / WebKitGTK development packages
 - *(Windows only)* WebView2 Runtime
 
-### Setup on Linux / WSL (Ubuntu example)
+### Setup on Linux / WSL (Ubuntu / Arch Linux example)
 ```bash
+# Ubuntu
 sudo apt update
 sudo apt install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.0-dev nodejs npm android-tools-adb
 # Use libwebkit2gtk-4.1-dev on Ubuntu 24.04+
+
+# Arch Linux
+sudo pacman -S --needed base-devel pkgconf gtk3 webkit2gtk-4.1 go nodejs npm android-tools
 ```
 
 Install Wails CLI and frontend dependencies:
@@ -164,10 +181,10 @@ go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
 ### Linux / WSL
 ```bash
 # Development mode
-wails dev # (On Ubuntu 24.04+, use: wails dev -tags webkit2_41)
+wails dev # (On Ubuntu 24.04+ / Arch Linux, use: wails dev -tags webkit2_41)
 
 # Build for Linux
-wails build # (On Ubuntu 24.04+, use: wails build -tags webkit2_41)
+wails build # (On Ubuntu 24.04+ / Arch Linux, use: wails build -tags webkit2_41)
 ./build/bin/kokoni-ec1-desktop
 
 # Cross-build for Windows (.exe) from WSL / Linux (no Windows dev tools required)
@@ -182,6 +199,23 @@ wails dev
 # Build
 wails build
 .\build\bin\kokoni-ec1-desktop.exe
+```
+
+### Updating the Embedded Server & Publishing Releases
+
+When [`kokoni-ec1-server`](https://github.com/nakonanya/kokoni-ec1-server) is updated, build its 32-bit ARM binaries (`kokoni_web` and `kokoni_launcher`) and run the sync script:
+
+```bash
+./scripts/sync-embedded-server.sh ../kokoni-ec1-server v0.2.0
+```
+
+This verifies the 32-bit ARM ELF headers and embedded version string, updates `embedded/*.gz`, and syncs `embeddedServerVersion` in `embedded.go` along with the SHA-256 checksums in `embedded_test.go`.
+
+GitHub Releases are built automatically by GitHub Actions (`.github/workflows/release.yml`). Pushing a `v*` tag tests and builds both the Linux (`webkit2_41`) binary and the Windows `.exe` (with embedded icon and manifest) and attaches them to the Release:
+
+```bash
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
 ## Feedback & Support

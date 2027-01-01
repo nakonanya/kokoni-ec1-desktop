@@ -1,20 +1,38 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"os"
 	"testing"
 )
 
-func fileSHA256(t *testing.T, path string) string {
+func verifyPrinterARMELF(t *testing.T, path string, wantSHA string) {
 	t.Helper()
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
+
 	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:])
+	if got := hex.EncodeToString(sum[:]); got != wantSHA {
+		t.Errorf("%s sha256 = %s, want %s", path, got, wantSHA)
+	}
+
+	if len(data) < 20 || string(data[:4]) != "\x7fELF" {
+		t.Fatalf("%s is not a valid ELF binary", path)
+	}
+	// KOKONI EC1 runs 32-bit ARM Android 5.1 (ELFCLASS32=1, ELFDATA2LSB=1, EM_ARM=40).
+	if data[4] != 1 || data[5] != 1 || binary.LittleEndian.Uint16(data[18:20]) != 40 {
+		t.Errorf("%s is not a 32-bit little-endian ARM ELF (class=%d data=%d machine=%d)",
+			path, data[4], data[5], binary.LittleEndian.Uint16(data[18:20]))
+	}
+
+	if !bytes.Contains(data, []byte(embeddedServerVersion)) {
+		t.Errorf("%s does not contain embeddedServerVersion %q", path, embeddedServerVersion)
+	}
 }
 
 func TestExtractEmbeddedServer(t *testing.T) {
@@ -27,12 +45,8 @@ func TestExtractEmbeddedServer(t *testing.T) {
 	const wantWebSHA = "e6e7e09ed839097c125ac38a08415d531b081363ac948f0c8c7ba0e57b8ed676"
 	const wantLauncherSHA = "fa10f68ac2b55077986ae49779b392cb86ca8c9a132d49191a5e5fff3ff0a95f"
 
-	if got := fileSHA256(t, extracted.WebPath); got != wantWebSHA {
-		t.Errorf("kokoni_web sha256 = %s, want %s", got, wantWebSHA)
-	}
-	if got := fileSHA256(t, extracted.LauncherPath); got != wantLauncherSHA {
-		t.Errorf("kokoni_launcher sha256 = %s, want %s", got, wantLauncherSHA)
-	}
+	verifyPrinterARMELF(t, extracted.WebPath, wantWebSHA)
+	verifyPrinterARMELF(t, extracted.LauncherPath, wantLauncherSHA)
 
 	extracted.Cleanup()
 	if _, err := os.Stat(extracted.Dir); !os.IsNotExist(err) {

@@ -16,6 +16,8 @@ var assets embed.FS
 var appIcon []byte
 
 func main() {
+	ensureLinuxDesktopIntegration(appIcon)
+
 	// Create an instance of the app structure
 	app := NewApp()
 

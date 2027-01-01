@@ -75,15 +75,8 @@ func normalizeConfig(cfg AppConfig) AppConfig {
 		cfg.RemotePort = defaultRemotePort
 	}
 
-	cfg.LauncherPath = strings.TrimSpace(cfg.LauncherPath)
-	if cfg.LauncherPath == "" {
-		cfg.LauncherPath = defaultLauncherPath
-	}
-
-	cfg.AgentDir = strings.TrimRight(strings.TrimSpace(cfg.AgentDir), "/")
-	if cfg.AgentDir == "" {
-		cfg.AgentDir = defaultAgentDir
-	}
+	cfg.LauncherPath = defaultLauncherPath
+	cfg.AgentDir = defaultAgentDir
 
 	cfg.GcodeDefaultDir = strings.TrimSpace(cfg.GcodeDefaultDir)
 	cfg.CustomAPIBase = strings.TrimRight(strings.TrimSpace(cfg.CustomAPIBase), "/")
@@ -204,7 +197,7 @@ func resolveADBExecutable(configured string) (string, error) {
 		if home, err := os.UserHomeDir(); err == nil && home != "" {
 			candidates = append(candidates, filepath.Join(home, "Android", "Sdk", "platform-tools", "adb"))
 		}
-		candidates = append(candidates, "/usr/bin/adb", "/usr/local/bin/adb")
+		candidates = append(candidates, "/usr/bin/adb", "/usr/local/bin/adb", "/opt/android-sdk/platform-tools/adb")
 	}
 
 	for _, c := range candidates {

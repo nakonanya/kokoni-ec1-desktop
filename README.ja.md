@@ -21,18 +21,23 @@ PC側から `.gcode` のアップロード・印刷開始を行った後は、�
 3. `kokoni-ec1-desktop.exe` を起動します。
    - ※初回起動時に「WindowsによってPCが保護されました」と表示された場合は、**「詳細情報」→「実行」** をクリックしてください。
 
-### Linux / WSL (Ubuntu 24.04 等) の場合
+### Linux / WSL (Ubuntu 24.04 / Arch Linux 等) の場合
 1. 実行に必要なランタイムパッケージと ADB を導入します：
    ```bash
+   # Ubuntu 24.04 等
    sudo apt update
    sudo apt install -y android-tools-adb libgtk-3-0t64 libwebkit2gtk-4.1-0
+
+   # Arch Linux
+   sudo pacman -S --needed android-tools gtk3 webkit2gtk-4.1
    ```
    （※Ubuntu 22.04 以前などで `libwebkit2gtk-4.1-0` がない場合は、後述の手順でソースからビルドしてください）
-2. Releases から Linux バイナリをダウンロードし、実行権限を付与して起動します：
+2. Releases から Linux バイナリをダウンロードし、任意のフォルダ（例: `~/Tools`）に配置して実行権限を付与・起動します：
    ```bash
    chmod +x kokoni-ec1-desktop
    ./kokoni-ec1-desktop
    ```
+   ※初回起動時に `~/.local/share/applications/kokoni-ec1.desktop` とアイコン（`~/.local/share/icons/kokoni-ec1.png`）が自動登録され、Wayland（KDE Plasma / GNOME 等）のタスクバーやアプリランチャー上でもアプリアイコンが適用されます。バイナリを別のフォルダへ移動した場合も、移動先から一度起動するだけでランチャーの参照パスが自動更新されます。
 
 ## 前提条件
 
@@ -67,6 +72,9 @@ PC側から `.gcode` のアップロード・印刷開始を行った後は、�
   - ルーター側でプリンターのIPアドレスを固定（DHCP固定割当）しておくと、プリンターやルーターの再起動後もIPが変わらず快適です。
 - **後からIPアドレスやG-codeの保存先フォルダを変更したい場合**:
   - 画面右上の **Settings** ボタン（または画面下部の `Diagnostics & Configuration` → `Connection & Environment Settings`）を開き、値を書き換えて **Save & Connect**（または **Save Settings**）を押してください。
+- **内蔵サーバーの手動再インストールやエージェントの再起動を行いたい場合**:
+  - 画面右上の **Settings** を開き、**Reinstall Built-in Server**（内蔵サーバーの `/system/bin` への再配置・再起動）または **Force Restart Agent**（ログ初期化・エージェント再起動）を実行してください。
+  - 処理完了時に新しいサーバープロセスの起動・ポート転送・UART接続確認まで自動で行われるため、**再インストール後にプリンター本体や本アプリを再起動する必要はありません**（なお、造形中は安全のためボタンがロックされます）。
 - **ADB接続が `offline` や `already connected` で止まる場合（ADBの多重接続競合）**:
   - プリンター側（Android 5.1 の `adbd`）は、**同時に1つのADBサーバーとしかWi-Fi接続（`:5555`）を維持できません**。
   - 同一PC内の **Windows側（`adb.exe`）と WSL側（Ubuntuの `adb`）の両方**、または複数のPCから同時に接続していると競合して `offline` になります。使わない側の環境で `adb disconnect` または `adb kill-server` を実行して接続を手放してください。
@@ -102,8 +110,10 @@ PCのターミナル（Windows の場合は PowerShell またはコマンドプ�
 # Wi-Fi接続の場合（USBケーブルで直接接続している場合は不要）
 adb connect <プリンターのIPアドレス>:5555
 
-# 1. エージェントの停止
-adb shell "su -c 'setenforce 0 2>/dev/null || true; /system/bin/kokoni_launcher stop 2>/dev/null || pkill kokoni_web 2>/dev/null || true'"
+# 1. root権限の有効化とエージェントの停止（adb root 後に Wi-Fi 接続が切れた場合は再度 adb connect を実行）
+adb root
+adb connect <プリンターのIPアドレス>:5555
+adb shell "setenforce 0 2>/dev/null || true; su -c '/system/bin/kokoni_launcher stop 2>/dev/null || killall kokoni_web 2>/dev/null || pkill kokoni_web 2>/dev/null || true'"
 
 # 2. /system/bin に導入したサーバーバイナリの削除
 adb shell "su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount /system /system) && rm -f /system/bin/kokoni_web /system/bin/kokoni_launcher && (mount -o ro,remount /system 2>/dev/null || mount -o ro,remount /system /system || true)'"
@@ -124,6 +134,9 @@ adb shell "su -c 'pm enable com.dq.printer && sync'"
 - 設定ファイル保存フォルダ：
   - Windows: `%AppData%\kokoni-ec1-desktop`
   - Linux / WSL: `~/.config/kokoni-ec1-desktop`
+- （Linuxのみ）自動登録されたデスクトップエントリ・アイコン：
+  - `~/.local/share/applications/kokoni-ec1.desktop`
+  - `~/.local/share/icons/kokoni-ec1.png`、`~/.local/share/icons/hicolor/512x512/apps/kokoni-ec1.png`
 
 ## 開発・ビルド環境
 
@@ -137,11 +150,15 @@ Linux(WSL含む)およびWindowsに対応しています。
 - (Linuxのみ) GTK / WebKitGTK 開発用パッケージ
 - (Windowsのみ) WebView2 Runtime
 
-### Linux / WSL での環境構築 (Ubuntuの例)
+### Linux / WSL での環境構築 (Ubuntu / Arch Linux の例)
 ```bash
+# Ubuntu
 sudo apt update
 sudo apt install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.0-dev nodejs npm android-tools-adb
-# Ubuntu 24.04などでは libwebkit2gtk-4.1-dev を使用
+# Ubuntu 24.04以降では libwebkit2gtk-4.1-dev を使用
+
+# Arch Linux
+sudo pacman -S --needed base-devel pkgconf gtk3 webkit2gtk-4.1 go nodejs npm android-tools
 ```
 
 Wails CLIのインストールとフロントエンド依存関係の解決:
@@ -164,10 +181,10 @@ go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
 ### Linux / WSL
 ```bash
 # 開発モード
-wails dev # (Ubuntu 24.04では wails dev -tags webkit2_41)
+wails dev # (Ubuntu 24.04 / Arch Linux では wails dev -tags webkit2_41)
 
 # Linux向けビルド
-wails build # (Ubuntu 24.04では wails build -tags webkit2_41)
+wails build # (Ubuntu 24.04 / Arch Linux では wails build -tags webkit2_41)
 ./build/bin/kokoni-ec1-desktop
 
 # WSL / Linux 上から Windows 向け (.exe) をクロスビルドする場合（Windows側への開発ツール導入不要）
@@ -182,6 +199,23 @@ wails dev
 # ビルド
 wails build
 .\build\bin\kokoni-ec1-desktop.exe
+```
+
+### 内蔵サーバーの更新とリリース作成
+
+別リポジトリの [`kokoni-ec1-server`](https://github.com/nakonanya/kokoni-ec1-server) を更新した場合は、ARM 向けにビルドしたバイナリ（`kokoni_web` / `kokoni_launcher`）があるディレクトリを指定して同期スクリプトを実行します：
+
+```bash
+./scripts/sync-embedded-server.sh ../kokoni-ec1-server v0.2.0
+```
+
+32-bit ARM ELF 形式とバージョン文字列が検証されたうえで、`embedded/*.gz` の再圧縮、`embedded.go` の `embeddedServerVersion`、`embedded_test.go` の SHA-256 ハッシュが一括更新されます。
+
+GitHub Releases への公開は GitHub Actions（`.github/workflows/release.yml`）で自動化されており、`v*` タグを push すると Linux バイナリ（`webkit2_41`）とアイコン埋め込み済みの Windows `.exe` が自動テスト・ビルドされて Release に添付されます：
+
+```bash
+git tag v0.3.1
+git push origin v0.3.1
 ```
 
 ## フィードバック・サポート

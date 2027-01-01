@@ -16,6 +16,7 @@ let appConfig = {
 
 let configFilePath = '';
 let embeddedServerVersion = '';
+let remoteServerVersion = '';
 let currentNozzleTemp = null;
 let currentTargetTemp = null;
 let apiBase = API_DEFAULT;
@@ -30,6 +31,7 @@ let isOnline = false;
 let uartConnected = false;
 let isBusy = false;
 let setupRunning = false;
+let setupMirrorToSettings = false;
 let setupLastError = '';
 
 document.querySelector('#app').innerHTML = `
@@ -245,13 +247,13 @@ document.querySelector('#app').innerHTML = `
             </label>
 
             <label class="field">
-              <span>Printer Launcher Path</span>
-              <input id="cfgLauncherPath" class="input mono" placeholder="/system/bin/kokoni_launcher" />
+              <span>Printer Launcher Path (Built-in Fixed)</span>
+              <input id="cfgLauncherPath" class="input mono input-readonly" value="/system/bin/kokoni_launcher" readonly />
             </label>
 
             <label class="field">
-              <span>Printer Agent Directory</span>
-              <input id="cfgAgentDir" class="input mono" placeholder="/data/local/kokoni_agent" />
+              <span>Printer Agent Directory (Built-in Fixed)</span>
+              <input id="cfgAgentDir" class="input mono input-readonly" value="/data/local/kokoni_agent" readonly />
             </label>
 
             <label class="field field-wide">
@@ -273,7 +275,12 @@ document.querySelector('#app').innerHTML = `
             <button id="refresh" type="button">Refresh Telemetry</button>
           </div>
 
-          <div id="cfgSaveStatus" class="readout-line"></div>
+          <div id="cfgSaveStatus" class="readout-line settings-status"></div>
+          <details id="cfgDiagDetails" hidden>
+            <summary>Setup Diagnostics Output</summary>
+            <pre id="cfgDiagBox"></pre>
+          </details>
+          <div id="serverVersionNote" class="config-path-note mono"></div>
           <div id="cfgFilePathNote" class="config-path-note mono"></div>
         </div>
       </details>
@@ -309,6 +316,35 @@ function computeApiBaseFromConfig(cfg) {
   return `http://127.0.0.1:${port}`;
 }
 
+function updateServerVersionNote() {
+  const el = $('serverVersionNote');
+  if (!el) return;
+  const builtin = embeddedServerVersion || 'unknown';
+  const remote = isOnline ? (remoteServerVersion || 'unknown') : 'offline';
+  el.textContent = `Built-in server: ${builtin} · Printer server: ${remote}`;
+}
+
+function setSettingsStatus(kind, message, diagnostics = '') {
+  const el = $('cfgSaveStatus');
+  if (el) {
+    el.textContent = message || '';
+    el.className = kind
+      ? `readout-line settings-status status-${kind}`
+      : 'readout-line settings-status';
+  }
+  const diagDetails = $('cfgDiagDetails');
+  const diagBox = $('cfgDiagBox');
+  if (diagDetails && diagBox) {
+    if (diagnostics) {
+      diagBox.textContent = diagnostics;
+      diagDetails.hidden = false;
+    } else {
+      diagBox.textContent = '';
+      diagDetails.hidden = true;
+    }
+  }
+}
+
 function syncFormFromConfig() {
   $('quickAdbTarget').value = appConfig.adb_target || '';
   $('cfgAdbTarget').value = appConfig.adb_target || '';
@@ -316,11 +352,12 @@ function syncFormFromConfig() {
   $('cfgLocalPort').value = String(appConfig.local_port || 18080);
   $('cfgRemotePort').value = String(appConfig.remote_port || 8080);
   $('cfgGcodeDir').value = appConfig.gcode_default_dir || '';
-  $('cfgLauncherPath').value = appConfig.launcher_path || '/system/bin/kokoni_launcher';
-  $('cfgAgentDir').value = appConfig.agent_dir || '/data/local/kokoni_agent';
+  $('cfgLauncherPath').value = '/system/bin/kokoni_launcher';
+  $('cfgAgentDir').value = '/data/local/kokoni_agent';
   $('cfgCustomApiBase').value = appConfig.custom_api_base || '';
   $('cfgAutoConnect').checked = Boolean(appConfig.auto_connect);
 
+  updateServerVersionNote();
   if (configFilePath) {
     $('cfgFilePathNote').textContent = `Config file: ${configFilePath}`;
   }
@@ -612,6 +649,7 @@ async function refresh() {
 
     isOnline = true;
     uartConnected = status?.uart_connected !== false;
+    remoteServerVersion = typeof status?.version === 'string' ? status.version : '';
     currentJobState = job?.state || 'unknown';
 
     const hasNozzle = typeof status?.nozzle_temp === 'number' && status.nozzle_temp > 0;
@@ -635,6 +673,7 @@ async function refresh() {
     $('statusBox').textContent = pretty(status);
     $('jobBox').textContent = pretty(job);
     $('jobHuman').innerHTML = renderJob(job);
+    updateServerVersionNote();
     updateAllButtons(job);
 
     if (!setupRunning) {
@@ -649,6 +688,7 @@ async function refresh() {
   } catch (err) {
     isOnline = false;
     uartConnected = false;
+    remoteServerVersion = '';
     currentJobState = 'unknown';
     currentNozzleTemp = null;
     currentTargetTemp = null;
@@ -657,6 +697,7 @@ async function refresh() {
     $('statusBox').textContent = String(err.message || err);
     $('jobBox').textContent = 'unavailable';
     $('jobHuman').textContent = 'unavailable';
+    updateServerVersionNote();
     updateDropZoneDisplay();
     updateAllButtons({ state: 'unknown' });
     if (!setupRunning) {
@@ -684,27 +725,34 @@ async function reloadLogs() {
 async function runSetup(options = false) {
   const forceRestart = typeof options === 'object' ? Boolean(options.forceRestart) : Boolean(options);
   const forceReinstall = typeof options === 'object' ? Boolean(options.forceReinstall) : false;
+  const fromSettings = typeof options === 'object' ? Boolean(options.fromSettings) : false;
 
   const wailsApp = window.go?.main?.App;
   if (!wailsApp?.ConnectAndPrepare) {
-    $('setupStatusText').textContent = 'ADB auto-setup requires the Wails desktop runtime.';
+    const msg = 'ADB auto-setup requires the Wails desktop runtime.';
+    $('setupStatusText').textContent = msg;
+    if (fromSettings) setSettingsStatus('error', `✕ ${msg}`);
     await refresh();
     return;
   }
   if (setupRunning) return;
 
   setupRunning = true;
+  setupMirrorToSettings = fromSettings || Boolean($('envSettingsDetails')?.open);
   setupLastError = '';
   $('setupDiagDetails').hidden = true;
   $('setupDiagBox').textContent = '';
   $('setupStatusDetail').hidden = true;
   $('setupStatusDetail').textContent = '';
+  let initialMsg = 'Starting connection & server check...';
   if (forceReinstall) {
-    $('setupStatusText').textContent = 'Installing built-in server onto printer...';
+    initialMsg = 'Reinstalling built-in server onto printer...';
   } else if (forceRestart) {
-    $('setupStatusText').textContent = 'Restarting printer agent via ADB...';
-  } else {
-    $('setupStatusText').textContent = 'Starting connection & server check...';
+    initialMsg = 'Restarting printer agent via ADB...';
+  }
+  $('setupStatusText').textContent = initialMsg;
+  if (setupMirrorToSettings) {
+    setSettingsStatus('info', `◎ ${initialMsg}`);
   }
   setConn('connecting', 'connecting...');
   updateAllButtons({ state: currentJobState });
@@ -719,11 +767,19 @@ async function runSetup(options = false) {
 
     if (res?.success) {
       setupLastError = '';
-      $('setupStatusText').textContent = res.message || 'KOKONI printer is ready.';
+      const okMsg = res.message || 'KOKONI printer is ready.';
+      $('setupStatusText').textContent = okMsg;
       $('setupStatusDetail').hidden = true;
+      if (setupMirrorToSettings) {
+        setSettingsStatus('ok', `✓ ${okMsg}`);
+      }
     } else if (res?.cancelled) {
       setupLastError = 'cancelled';
-      $('setupStatusText').textContent = res.message || 'Connection setup cancelled.';
+      const cancelMsg = res.message || 'Connection setup cancelled.';
+      $('setupStatusText').textContent = cancelMsg;
+      if (setupMirrorToSettings) {
+        setSettingsStatus('error', `▲ ${cancelMsg}`);
+      }
     } else {
       setupLastError = res?.message || 'Connection failed.';
       $('setupStatusText').textContent = setupLastError;
@@ -731,12 +787,19 @@ async function runSetup(options = false) {
         $('setupDiagBox').textContent = res.diagnostics;
         $('setupDiagDetails').hidden = false;
       }
+      if (setupMirrorToSettings) {
+        setSettingsStatus('error', `✕ ${setupLastError}`, res?.diagnostics || '');
+      }
     }
   } catch (err) {
     setupLastError = String(err?.message || err);
     $('setupStatusText').textContent = setupLastError;
+    if (setupMirrorToSettings) {
+      setSettingsStatus('error', `✕ ${setupLastError}`);
+    }
   } finally {
     setupRunning = false;
+    setupMirrorToSettings = false;
     await refresh();
     await reloadLogs();
     updateAllButtons({ state: currentJobState });
@@ -748,6 +811,9 @@ if (window.runtime?.EventsOnMultiple) {
     if (!progress) return;
     if (progress.message) {
       $('setupStatusText').textContent = progress.message;
+      if (setupMirrorToSettings) {
+        setSettingsStatus('info', `◎ ${progress.message}`);
+      }
     }
     const detailEl = $('setupStatusDetail');
     if (detailEl) {
@@ -1065,6 +1131,18 @@ $('quickConnectBtn').onclick = async () => {
   }
 };
 
+$('quickAdbTarget').addEventListener('input', () => {
+  if ($('cfgAdbTarget').value !== $('quickAdbTarget').value) {
+    $('cfgAdbTarget').value = $('quickAdbTarget').value;
+  }
+});
+
+$('cfgAdbTarget').addEventListener('input', () => {
+  if ($('quickAdbTarget').value !== $('cfgAdbTarget').value) {
+    $('quickAdbTarget').value = $('cfgAdbTarget').value;
+  }
+});
+
 $('quickAdbTarget').addEventListener('keydown', (event) => {
   if (event.key === 'Enter') {
     event.preventDefault();
@@ -1085,20 +1163,20 @@ $('printerPrepareBtn').onclick = () => runSetup(false);
 $('saveCfgBtn').onclick = async () => {
   try {
     await persistConfig(readConfigFromForm());
-    $('cfgSaveStatus').textContent = 'Settings saved.';
+    setSettingsStatus('ok', '✓ Settings saved.');
     await refresh();
   } catch (err) {
-    $('cfgSaveStatus').textContent = String(err?.message || err);
+    setSettingsStatus('error', `✕ ${String(err?.message || err)}`);
   }
 };
 
 $('saveAndConnectBtn').onclick = async () => {
   try {
     await persistConfig(readConfigFromForm());
-    $('cfgSaveStatus').textContent = 'Settings saved. Starting connection...';
-    await runSetup(false);
+    setSettingsStatus('info', '◎ Settings saved. Starting connection...');
+    await runSetup({ forceRestart: false, fromSettings: true });
   } catch (err) {
-    $('cfgSaveStatus').textContent = String(err?.message || err);
+    setSettingsStatus('error', `✕ ${String(err?.message || err)}`);
   }
 };
 
@@ -1112,9 +1190,9 @@ $('forceRestartAgentBtn').onclick = async () => {
 
   try {
     await persistConfig(readConfigFromForm());
-    await runSetup({ forceRestart: true });
+    await runSetup({ forceRestart: true, fromSettings: true });
   } catch (err) {
-    $('cfgSaveStatus').textContent = String(err?.message || err);
+    setSettingsStatus('error', `✕ ${String(err?.message || err)}`);
   }
 };
 
@@ -1128,9 +1206,9 @@ $('reinstallServerBtn').onclick = async () => {
 
   try {
     await persistConfig(readConfigFromForm());
-    await runSetup({ forceReinstall: true });
+    await runSetup({ forceReinstall: true, fromSettings: true });
   } catch (err) {
-    $('cfgSaveStatus').textContent = String(err?.message || err);
+    setSettingsStatus('error', `✕ ${String(err?.message || err)}`);
   }
 };
 

@@ -1,0 +1,157 @@
+name: Build & Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    name: Build Linux (amd64 / webkit2_41)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install GTK3 & WebKit2GTK 4.1 dev packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+
+      - name: Build frontend assets
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Go tests (including embedded ARM ELF & version checks)
+        run: go test -tags webkit2_41 -v ./...
+
+      - name: Build Linux binary
+        run: |
+          wails build -tags webkit2_41
+          chmod +x build/bin/kokoni-ec1-desktop
+          ls -lh build/bin/kokoni-ec1-desktop
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kokoni-ec1-desktop-linux-amd64
+          path: build/bin/kokoni-ec1-desktop
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (amd64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install Wails CLI
+        run: go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+
+      - name: Build frontend assets
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Go tests (including embedded ARM ELF & version checks)
+        run: go test -v ./...
+
+      - name: Build Windows executable with embedded icon & manifest
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -match '^refs/tags/v(\d+\.\d+\.\d+)$') {
+            $tagVer = $Matches[1]
+            $wailsCfg = Get-Content "wails.json" -Raw | ConvertFrom-Json
+            $wailsCfg.info.productVersion = $tagVer
+            $wailsCfg | ConvertTo-Json -Depth 10 | Set-Content "wails.json" -Encoding UTF8
+            Write-Host "Synced wails.json productVersion to $tagVer"
+          }
+          if (-not (Test-Path "build/windows/icon.ico")) {
+            throw "build/windows/icon.ico is missing"
+          }
+          wails build
+          if (-not (Test-Path "build/bin/kokoni-ec1-desktop.exe")) {
+            throw "build/bin/kokoni-ec1-desktop.exe was not produced"
+          }
+          $ver = (Get-Item "build/bin/kokoni-ec1-desktop.exe").VersionInfo
+          Write-Host "Built ProductName=$($ver.ProductName) FileVersion=$($ver.FileVersion)"
+          if ([string]::IsNullOrWhiteSpace($ver.ProductName)) {
+            throw "Windows PE resources (.syso / icon / version info) were not embedded into .exe"
+          }
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kokoni-ec1-desktop-windows-amd64
+          path: build/bin/kokoni-ec1-desktop.exe
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - build-linux
+      - build-windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          chmod +x kokoni-ec1-desktop
+          sha256sum kokoni-ec1-desktop kokoni-ec1-desktop.exe | tee SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/kokoni-ec1-desktop
+            release-assets/kokoni-ec1-desktop.exe
+            release-assets/SHA256SUMS.txt

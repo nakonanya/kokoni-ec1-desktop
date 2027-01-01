@@ -907,6 +907,45 @@ details pre {
   margin-top: 12px;
 }
 
+.input-readonly {
+  background: var(--bg-well);
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.settings-status {
+  margin-top: 8px;
+}
+
+.settings-status.status-info {
+  padding: 6px 9px;
+  border-radius: 4px;
+  background: #eff6ff;
+  border: 1px dashed var(--cud-blue);
+  color: var(--cud-blue);
+  font-weight: 600;
+}
+
+.settings-status.status-ok {
+  padding: 6px 9px;
+  border-radius: 4px;
+  background: #f0fdfa;
+  border: 1px solid var(--cud-teal-bright);
+  border-left-width: 4px;
+  color: #115e59;
+  font-weight: 600;
+}
+
+.settings-status.status-error {
+  padding: 6px 9px;
+  border-radius: 4px;
+  background: #fff5f0;
+  border: 1px solid var(--cud-vermilion);
+  border-left-width: 4px;
+  color: var(--cud-vermilion-text);
+  font-weight: 600;
+}
+
 .config-path-note {
   margin-top: 6px;
   font-size: 11px;

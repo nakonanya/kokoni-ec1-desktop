@@ -212,6 +212,10 @@ func (a *App) deployEmbeddedServer(ctx context.Context, adbBin, target string, c
 		return ctx.Err()
 	}
 
+	// Remove any stale root-owned temp binaries before `adb push` so push never hits permission errors.
+	_, _ = runADBTarget(ctx, adbBin, target, 8*time.Second, "shell",
+		"su -c 'rm -f /data/local/tmp/kokoni_web /data/local/tmp/kokoni_launcher' >/dev/null 2>&1 || rm -f /data/local/tmp/kokoni_web /data/local/tmp/kokoni_launcher >/dev/null 2>&1 || true")
+
 	a.emitSetupProgress("deploy", "Uploading kokoni_web to printer...", "")
 	if out, err := runADBTarget(ctx, adbBin, target, 60*time.Second, "push", extracted.WebPath, "/data/local/tmp/kokoni_web"); err != nil {
 		return fmt.Errorf("adb push kokoni_web failed: %v (%s)", err, out)
@@ -225,15 +229,26 @@ func (a *App) deployEmbeddedServer(ctx context.Context, adbBin, target string, c
 	a.emitSetupProgress("deploy", "Stopping stock app & previous agent...", "")
 	_, _ = runADBTarget(ctx, adbBin, target, 10*time.Second, "shell",
 		"su -c 'pm disable com.dq.printer >/dev/null 2>&1 || true; am force-stop com.dq.printer >/dev/null 2>&1 || true'")
-	_, _ = runADBTarget(ctx, adbBin, target, 10*time.Second, "shell",
-		fmt.Sprintf("su -c '%s stop >/dev/null 2>&1 || pkill kokoni_web >/dev/null 2>&1 || true'", cfg.LauncherPath))
+	// Stop any running kokoni_web using the freshly uploaded launcher first (works even if
+	// /system/bin/kokoni_launcher was missing or corrupted), then fall back to installed launcher / killall / pkill.
+	stopCmd := fmt.Sprintf(
+		"su -c 'chmod 755 /data/local/tmp/kokoni_launcher >/dev/null 2>&1 || true; "+
+			"/data/local/tmp/kokoni_launcher stop >/dev/null 2>&1 || true; "+
+			"%s stop >/dev/null 2>&1 || true; "+
+			"killall kokoni_web >/dev/null 2>&1 || pkill kokoni_web >/dev/null 2>&1 || true'",
+		cfg.LauncherPath,
+	)
+	_, _ = runADBTarget(ctx, adbBin, target, 12*time.Second, "shell", stopCmd)
 	if err := sleepWithContext(ctx, time.Second); err != nil {
 		return err
 	}
 
 	a.emitSetupProgress("deploy", "Installing server binaries into /system/bin...", "")
+	// Unlink destination paths (`rm -f`) before writing so Linux allocates fresh inodes
+	// and never fails with ETXTBSY ("Text file busy"), then `sync` before remounting /system ro.
 	installCmd := fmt.Sprintf(
 		"su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount /system /system) && "+
+			"rm -f /system/bin/kokoni_web %s && "+
 			"cat /data/local/tmp/kokoni_web > /system/bin/kokoni_web && "+
 			"chmod 755 /system/bin/kokoni_web && "+
 			"(chcon u:object_r:system_file:s0 /system/bin/kokoni_web 2>/dev/null || true) && "+
@@ -243,15 +258,16 @@ func (a *App) deployEmbeddedServer(ctx context.Context, adbBin, target string, c
 			"rm -f /data/local/tmp/kokoni_web /data/local/tmp/kokoni_launcher && "+
 			"mkdir -p %s/jobs/uploaded && "+
 			"chmod -R 777 %s && "+
+			"sync && "+
 			"(mount -o ro,remount /system 2>/dev/null || mount -o ro,remount /system /system || true)'",
-		cfg.LauncherPath, cfg.LauncherPath, cfg.LauncherPath, cfg.AgentDir, cfg.AgentDir,
+		cfg.LauncherPath, cfg.LauncherPath, cfg.LauncherPath, cfg.LauncherPath, cfg.AgentDir, cfg.AgentDir,
 	)
-	if out, err := runADBTarget(ctx, adbBin, target, 25*time.Second, "shell", installCmd); err != nil {
+	if out, err := runADBTarget(ctx, adbBin, target, 30*time.Second, "shell", installCmd); err != nil {
 		return fmt.Errorf("install to /system/bin failed: %v (%s)", err, out)
 	}
 
 	if !checkInstalledServerUpToDate(ctx, adbBin, target, cfg.LauncherPath) {
-		return fmt.Errorf("server binary verification failed after install")
+		return fmt.Errorf("server binary verification failed after install (expected %s)", embeddedServerVersion)
 	}
 
 	return nil
@@ -284,6 +300,14 @@ func collectDiagnostics(ctx context.Context, adbBin string, cfg AppConfig, apiBa
 
 	b.WriteString("\n=== ps (kokoni) ===\n")
 	if out, err := runADBTarget(ctx, adbBin, cfg.ADBTarget, 5*time.Second, "shell", "ps | grep kokoni || true"); out != "" {
+		b.WriteString(out + "\n")
+	} else if err != nil {
+		b.WriteString(err.Error() + "\n")
+	}
+
+	b.WriteString("\n=== current.log (tail) ===\n")
+	logCmd := fmt.Sprintf("su -c 'tail -n 25 %s/current.log 2>&1 || cat %s/current.log 2>&1'", cfg.AgentDir, cfg.AgentDir)
+	if out, err := runADBTarget(ctx, adbBin, cfg.ADBTarget, 5*time.Second, "shell", logCmd); out != "" {
 		b.WriteString(out + "\n")
 	} else if err != nil {
 		b.WriteString(err.Error() + "\n")
@@ -500,7 +524,10 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, opts connec
 	}
 
 	a.emitSetupProgress("root", "Preparing ADB root & SELinux...", "")
-	_, _ = runADBTarget(ctx, adbBin, target, 8*time.Second, "root")
+	rootOut, _ := runADBTarget(ctx, adbBin, target, 8*time.Second, "root")
+	if strings.Contains(strings.ToLower(rootOut), "restarting") {
+		_ = sleepWithContext(ctx, 1200*time.Millisecond)
+	}
 
 	// adb root may restart adbd and momentarily drop Wi-Fi ADB; ensure device is back online.
 	for i := 1; i <= 10; i++ {
@@ -525,7 +552,17 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, opts connec
 		}
 	}
 
-	_, _ = runADBTarget(ctx, adbBin, target, 5*time.Second, "shell", "setenforce 0")
+	// Run direct `setenforce 0` first (in adbd's u:r:su:s0 context after `adb root`), because on
+	// KOKONI EC1's Android 5.1 `su -c` runs as u:r:init:s0 which SELinux denies from calling setenforce.
+	for i := 0; i < 3; i++ {
+		enfOut, _ := runADBTarget(ctx, adbBin, target, 5*time.Second, "shell",
+			"setenforce 0 2>/dev/null || true; su -c 'setenforce 0' 2>/dev/null || true; getenforce 2>/dev/null || true")
+		lowerEnf := strings.ToLower(enfOut)
+		if strings.Contains(lowerEnf, "permissive") || strings.Contains(lowerEnf, "disabled") {
+			break
+		}
+		_ = sleepWithContext(ctx, 500*time.Millisecond)
+	}
 
 	// 5. Check whether server binaries need to be installed or updated on the printer.
 	needsDeploy := opts.ForceReinstall
@@ -552,7 +589,9 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, opts connec
 		}
 	} else if opts.ForceRestart {
 		a.emitSetupProgress("stop", "Stopping running kokoni_agent...", "")
-		_, _ = runADBTarget(ctx, adbBin, target, 10*time.Second, "shell", fmt.Sprintf("su -c '%s stop >/dev/null 2>&1 || true'", cfg.LauncherPath))
+		_, _ = runADBTarget(ctx, adbBin, target, 10*time.Second, "shell",
+			fmt.Sprintf("su -c '%s stop >/dev/null 2>&1 || killall kokoni_web >/dev/null 2>&1 || pkill kokoni_web >/dev/null 2>&1 || true'", cfg.LauncherPath))
+		_ = sleepWithContext(ctx, 500*time.Millisecond)
 	}
 
 	// 6. Prepare workspace & start launcher.
@@ -600,10 +639,15 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, opts connec
 			return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
 		}
 		st, _, serr := probeAgentStatus(ctx, apiBase, 2*time.Second)
-		if serr == nil && st.Agent == "running" && st.Printer == "ready" && st.UARTConnected {
-			msg := "KOKONI printer is ready."
-			if needsDeploy {
-				msg = "Built-in server installed & KOKONI printer is ready."
+		versionOK := !needsDeploy || st == nil || st.Version == embeddedServerVersion
+		if serr == nil && st.Agent == "running" && st.Printer == "ready" && st.UARTConnected && versionOK {
+			msg := fmt.Sprintf("KOKONI printer is ready (server %s).", embeddedServerVersion)
+			if needsDeploy && opts.ForceReinstall {
+				msg = fmt.Sprintf("Built-in server (%s) reinstalled & KOKONI printer is ready.", embeddedServerVersion)
+			} else if needsDeploy {
+				msg = fmt.Sprintf("Built-in server (%s) installed & KOKONI printer is ready.", embeddedServerVersion)
+			} else if opts.ForceRestart {
+				msg = fmt.Sprintf("Printer agent (%s) restarted & ready.", embeddedServerVersion)
 			}
 			a.emitSetupProgress("done", msg, "")
 			return SetupResult{Success: true, Message: msg, APIBase: apiBase}
