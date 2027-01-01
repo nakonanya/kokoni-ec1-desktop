@@ -764,6 +764,58 @@ pre {
 }
 
 /* Spatial 2D Bed Leveling Pad (Bambu Studio Axis Widget Style) */
+.park-standby-row {
+  margin-bottom: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px dashed var(--border-subtle);
+}
+
+.park-standby-row button {
+  width: 100%;
+  border-color: var(--cud-blue);
+  color: var(--cud-blue);
+  background: #f8fbff;
+}
+
+.park-standby-row button:hover:not(:disabled) {
+  background: #eff6ff;
+  border-color: var(--cud-blue-hover);
+}
+
+.level-lock-note {
+  margin-bottom: 8px;
+}
+
+.level-lock-note.unlocked {
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: #fffbeb;
+  border: 1px dashed var(--cud-amber);
+  color: #92400e;
+  font-weight: 600;
+}
+
+button.level-unlocked-btn {
+  background: var(--cud-amber-fill);
+  border-color: #d97706;
+  color: #111827;
+  font-weight: 700;
+}
+
+button.level-unlocked-btn:hover:not(:disabled) {
+  background: #f59e0b;
+  border-color: #b45309;
+  color: #111827;
+}
+
+.level-home-row {
+  margin-bottom: 6px;
+}
+
+.level-home-row button {
+  width: 100%;
+}
+
 .bed-pad {
   display: grid;
   grid-template-columns: 1fr 1fr;

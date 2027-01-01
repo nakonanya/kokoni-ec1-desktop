@@ -42,8 +42,8 @@ func TestExtractEmbeddedServer(t *testing.T) {
 	}
 	defer extracted.Cleanup()
 
-	const wantWebSHA = "e6e7e09ed839097c125ac38a08415d531b081363ac948f0c8c7ba0e57b8ed676"
-	const wantLauncherSHA = "fa10f68ac2b55077986ae49779b392cb86ca8c9a132d49191a5e5fff3ff0a95f"
+	const wantWebSHA = "5d4baee948d208fd5aec61e1cb8ce8db47181121f7797c8f632ff0fcc8920cb5"
+	const wantLauncherSHA = "3754f7aea7459ac0daeeacf91db8776c0e230fa2b1a6b022a4b0f3f78442e209"
 
 	verifyPrinterARMELF(t, extracted.WebPath, wantWebSHA)
 	verifyPrinterARMELF(t, extracted.LauncherPath, wantLauncherSHA)

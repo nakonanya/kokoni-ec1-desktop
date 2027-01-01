@@ -26,9 +26,11 @@ let selectedFile = null;
 let selectedFilePath = '';
 let selectedFileName = '';
 let filamentHot = false;
+let levelingUnlocked = false;
 let currentJobState = 'unknown';
 let isOnline = false;
 let uartConnected = false;
+let printerZHomed = false;
 let isBusy = false;
 let setupRunning = false;
 let setupMirrorToSettings = false;
@@ -162,7 +164,17 @@ document.querySelector('#app').innerHTML = `
         <section class="panel">
           <div class="panel-head">
             <h2>Bed Leveling</h2>
-            <button id="levelHome" class="btn-compact">Home (G28)</button>
+            <button id="toggleLevelLock" class="btn-compact" type="button">Unlock</button>
+          </div>
+
+          <div class="park-standby-row">
+            <button id="parkTopRight" type="button">Park Top-Right (Z58 · X100 Y0)</button>
+          </div>
+
+          <div id="levelLockState" class="readout-line level-lock-note">Locked: confirm build plate is empty before unlocking.</div>
+
+          <div class="level-home-row">
+            <button id="levelHome" type="button">Home All Axes (G28)</button>
           </div>
 
           <div class="bed-pad">
@@ -649,6 +661,7 @@ async function refresh() {
 
     isOnline = true;
     uartConnected = status?.uart_connected !== false;
+    printerZHomed = status?.z_homed === true;
     remoteServerVersion = typeof status?.version === 'string' ? status.version : '';
     currentJobState = job?.state || 'unknown';
 
@@ -662,6 +675,7 @@ async function refresh() {
 
     if (!uartConnected || isJobActiveState(currentJobState)) {
       filamentHot = false;
+      levelingUnlocked = false;
     } else if (currentNozzleTemp !== null) {
       if (currentNozzleTemp >= 180) {
         filamentHot = true;
@@ -688,11 +702,13 @@ async function refresh() {
   } catch (err) {
     isOnline = false;
     uartConnected = false;
+    printerZHomed = false;
     remoteServerVersion = '';
     currentJobState = 'unknown';
     currentNozzleTemp = null;
     currentTargetTemp = null;
     filamentHot = false;
+    levelingUnlocked = false;
 
     $('statusBox').textContent = String(err.message || err);
     $('jobBox').textContent = 'unavailable';
@@ -940,12 +956,16 @@ async function cooldownFilament() {
 
 async function sendLevelingSequence(label, commands) {
   if (isBusy || setupRunning) return;
+  if (!levelingUnlocked) {
+    alert('Bed Leveling is locked. Click Unlock after confirming the build plate is empty.');
+    return;
+  }
   if (isJobActiveState(currentJobState)) {
     alert('Leveling controls are disabled while a job is active.');
     return;
   }
 
-  const ok = confirm(`${label}?\n\nMake sure the printer area is clear.`);
+  const ok = confirm(`${label}?\n\nMake sure no printed object is left on the build plate.`);
   if (!ok) return;
 
   setBusy(true);
@@ -963,7 +983,38 @@ async function sendLevelingSequence(label, commands) {
 }
 
 function updateLevelingButtons() {
-  const disabled = !isOnline || !uartConnected || isJobActiveState(currentJobState) || isBusy || setupRunning;
+  const baseDisabled = !isOnline || !uartConnected || isJobActiveState(currentJobState) || isBusy || setupRunning;
+  const parkBtn = $('parkTopRight');
+  const toggleBtn = $('toggleLevelLock');
+  const noteEl = $('levelLockState');
+
+  if (parkBtn) {
+    parkBtn.disabled = baseDisabled;
+  }
+
+  if (toggleBtn) {
+    toggleBtn.disabled = baseDisabled;
+    toggleBtn.textContent = levelingUnlocked ? '▲ Lock' : 'Unlock';
+    toggleBtn.className = levelingUnlocked ? 'btn-compact level-unlocked-btn' : 'btn-compact';
+  }
+
+  if (noteEl) {
+    if (!isOnline || !uartConnected) {
+      noteEl.textContent = 'Offline: connect printer before bed leveling.';
+      noteEl.className = 'readout-line level-lock-note';
+    } else if (isJobActiveState(currentJobState)) {
+      noteEl.textContent = 'Locked while print job is active.';
+      noteEl.className = 'readout-line level-lock-note';
+    } else if (levelingUnlocked) {
+      noteEl.textContent = '▲ Unlocked: ensure build plate is clear before moving axes.';
+      noteEl.className = 'readout-line level-lock-note unlocked';
+    } else {
+      noteEl.textContent = 'Locked: confirm build plate is empty before unlocking.';
+      noteEl.className = 'readout-line level-lock-note';
+    }
+  }
+
+  const moveDisabled = baseDisabled || !levelingUnlocked;
   const ids = [
     'levelHome',
     'levelCenter',
@@ -975,7 +1026,7 @@ function updateLevelingButtons() {
 
   for (const id of ids) {
     const btn = $(id);
-    if (btn) btn.disabled = disabled;
+    if (btn) btn.disabled = moveDisabled;
   }
 }
 
@@ -1340,6 +1391,7 @@ $('start').onclick = () => {
   const ok = confirm('Start printing the uploaded G-code?\n\nCheck that the printer is ready, the build plate is clear, and filament is loaded.');
   if (!ok) return;
   filamentHot = false;
+  levelingUnlocked = false;
   post('/api/job/start');
 };
 
@@ -1362,7 +1414,50 @@ $('filamentUnload340').onclick = () => moveFilament(-340);
 $('extrude20').onclick = () => moveFilament(20);
 $('retract20').onclick = () => moveFilament(-20);
 
-$('levelHome').onclick = () => sendLevelingSequence('Home', [
+$('parkTopRight').onclick = async () => {
+  if (isBusy || setupRunning) return;
+  if (isJobActiveState(currentJobState)) {
+    alert('Cannot park manually while a job is active.');
+    return;
+  }
+  const msg = printerZHomed
+    ? 'Move head to Top-Right-Front standby position (Z58 · X100 Y0)?'
+    : 'Move head to Top-Right-Front standby position (Z58 · X100 Y0)?\n\nNote: Z axis has not been homed (G28) since printer power-on. If the head is already at the very top ceiling, Z58 may touch the upper limit. Continue?';
+  if (!confirm(msg)) return;
+
+  setBusy(true);
+  try {
+    $('actionResult').textContent = 'Parking head at Top-Right-Front (Z58 · X100 Y0)...';
+    await sendManualCommand('G90\nG1 Z58 F900\nG28 X0 Y0\nM84');
+    $('actionResult').textContent = 'Parked at Top-Right-Front (Z58 · X100 Y0).';
+    await refresh();
+    await reloadLogs();
+  } catch (err) {
+    $('actionResult').textContent = String(err.message || err);
+  } finally {
+    setBusy(false);
+  }
+};
+
+$('toggleLevelLock').onclick = () => {
+  if (isBusy || setupRunning || !isOnline || !uartConnected || isJobActiveState(currentJobState)) {
+    return;
+  }
+  if (levelingUnlocked) {
+    levelingUnlocked = false;
+    updateLevelingButtons();
+    return;
+  }
+  const hasRecentPrint = ['done', 'cancelled', 'interrupted', 'error'].includes(currentJobState);
+  const promptMsg = hasRecentPrint
+    ? 'Unlock Bed Leveling controls?\n\nWARNING: A print job recently finished or stopped.\nRemove any printed object from the build plate first — homing (G28) or moving axes with an object on the bed will cause a collision!'
+    : 'Unlock Bed Leveling controls?\n\nConfirm that the build plate is completely empty before homing or moving axes.';
+  if (!confirm(promptMsg)) return;
+  levelingUnlocked = true;
+  updateLevelingButtons();
+};
+
+$('levelHome').onclick = () => sendLevelingSequence('Home (G28)', [
   'G28',
 ]);
 

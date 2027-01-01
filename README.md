@@ -93,7 +93,7 @@ Simply launch the application (`kokoni-ec1-desktop` / `kokoni-ec1-desktop.exe`) 
 - **Print Task**: Start, pause, resume, and cancel prints with progress percentage, executed line count, estimated time, and layer readout.
 - **G-code File**: Drag-and-drop `.gcode` selection, remembered/pinned directory support, and streaming uploads.
 - **Extruder & Filament**: Real-time nozzle temperature monitoring, preheat (200 °C) / cooldown, 340 mm load/unload, and ±20 mm micro-adjustments (with safety locks during printing or cold extrusion).
-- **Bed Leveling**: Home (`G28`) and a 2D pad mapped to the physical bed layout for moving to all four corners and the center.
+- **Bed Leveling & Auto-Park**: Automatic and manual standby parking at top-right-front (`Z58 · X100 Y0`) after print completion/cancellation, plus a safety-locked Home (`G28`) and 2D bed pad to prevent accidental collisions with finished prints.
 - **Device & Lighting**: Automatic ADB connection/reconnection, UART initialization, and safe chamber light ON/OFF control even during printing.
 - **Agent Log**: Auto-tailing agent log viewer with scroll-position preservation.
 - **Color Universal Design (CUD)**: High-visibility light theme with combined color and shape/line-style status indicators.

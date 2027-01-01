@@ -88,6 +88,74 @@ func hasExactLine(output, want string) bool {
 	return false
 }
 
+func lastNLines(text string, n int) string {
+	text = strings.TrimRight(text, "\r\n")
+	if text == "" || n <= 0 {
+		return ""
+	}
+	lines := strings.Split(text, "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
+}
+
+func ensureADBRootAndPermissive(ctx context.Context, adbBin, target string, isWifi bool) {
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return
+		}
+		idOut, _ := runADBTarget(ctx, adbBin, target, 4*time.Second, "shell", "id")
+		if strings.Contains(idOut, "uid=0") {
+			break
+		}
+
+		rootOut, _ := runADBTarget(ctx, adbBin, target, 8*time.Second, "root")
+		if strings.Contains(strings.ToLower(rootOut), "restarting") {
+			_ = sleepWithContext(ctx, 1500*time.Millisecond)
+		} else {
+			_ = sleepWithContext(ctx, 500*time.Millisecond)
+		}
+
+		// adb root restarts adbd and momentarily drops Wi-Fi ADB; wait until back online.
+		for i := 1; i <= 10; i++ {
+			if ctx.Err() != nil {
+				return
+			}
+			var connOut string
+			if isWifi {
+				connOut, _ = runADBGlobal(ctx, adbBin, 4*time.Second, "connect", target)
+			}
+			if ok, _ := checkADBDeviceState(ctx, adbBin, target, 4*time.Second); ok {
+				break
+			}
+			_ = sleepWithContext(ctx, time.Second)
+			ok, stateDetail := checkADBDeviceState(ctx, adbBin, target, 4*time.Second)
+			if ok {
+				break
+			}
+			if isWifi && (strings.Contains(connOut, "already connected") || strings.Contains(stateDetail, "offline")) {
+				_, _ = runADBGlobal(ctx, adbBin, 4*time.Second, "disconnect", target)
+				_ = sleepWithContext(ctx, 300*time.Millisecond)
+			}
+		}
+	}
+
+	// Run direct `setenforce 0` first (in adbd's u:r:su:s0 context after `adb root`), because on
+	// KOKONI EC1's Android 5.1 `su -c` runs as u:r:init:s0 which SELinux denies from calling setenforce.
+	for i := 0; i < 3; i++ {
+		if ctx.Err() != nil {
+			return
+		}
+		enfOut, _ := runADBTarget(ctx, adbBin, target, 5*time.Second, "shell",
+			"setenforce 0 2>/dev/null || true; su -c 'setenforce 0' 2>/dev/null || true; getenforce 2>/dev/null || true")
+		lowerEnf := strings.ToLower(enfOut)
+		if strings.Contains(lowerEnf, "permissive") || strings.Contains(lowerEnf, "disabled") {
+			break
+		}
+		_ = sleepWithContext(ctx, 500*time.Millisecond)
+	}
+}
 // checkADBDeviceState runs "adb [-s target] get-state" capturing stdout separately from daemon stderr messages.
 func checkADBDeviceState(ctx context.Context, adbBin, target string, timeout time.Duration) (bool, string) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
@@ -305,10 +373,10 @@ func collectDiagnostics(ctx context.Context, adbBin string, cfg AppConfig, apiBa
 		b.WriteString(err.Error() + "\n")
 	}
 
-	b.WriteString("\n=== current.log (tail) ===\n")
-	logCmd := fmt.Sprintf("su -c 'tail -n 25 %s/current.log 2>&1 || cat %s/current.log 2>&1'", cfg.AgentDir, cfg.AgentDir)
+	b.WriteString("\n=== current.log (latest 25 lines) ===\n")
+	logCmd := fmt.Sprintf("su -c 'cat %s/current.log 2>&1'", cfg.AgentDir)
 	if out, err := runADBTarget(ctx, adbBin, cfg.ADBTarget, 5*time.Second, "shell", logCmd); out != "" {
-		b.WriteString(out + "\n")
+		b.WriteString(lastNLines(out, 25) + "\n")
 	} else if err != nil {
 		b.WriteString(err.Error() + "\n")
 	}
@@ -524,45 +592,7 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, opts connec
 	}
 
 	a.emitSetupProgress("root", "Preparing ADB root & SELinux...", "")
-	rootOut, _ := runADBTarget(ctx, adbBin, target, 8*time.Second, "root")
-	if strings.Contains(strings.ToLower(rootOut), "restarting") {
-		_ = sleepWithContext(ctx, 1200*time.Millisecond)
-	}
-
-	// adb root may restart adbd and momentarily drop Wi-Fi ADB; ensure device is back online.
-	for i := 1; i <= 10; i++ {
-		if ctx.Err() != nil {
-			return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
-		}
-		var connOut string
-		if isWifi {
-			connOut, _ = runADBGlobal(ctx, adbBin, 4*time.Second, "connect", target)
-		}
-		if ok, _ := checkADBDeviceState(ctx, adbBin, target, 4*time.Second); ok {
-			break
-		}
-		_ = sleepWithContext(ctx, time.Second)
-		ok, stateDetail := checkADBDeviceState(ctx, adbBin, target, 4*time.Second)
-		if ok {
-			break
-		}
-		if isWifi && (strings.Contains(connOut, "already connected") || strings.Contains(stateDetail, "offline")) {
-			_, _ = runADBGlobal(ctx, adbBin, 4*time.Second, "disconnect", target)
-			_ = sleepWithContext(ctx, 300*time.Millisecond)
-		}
-	}
-
-	// Run direct `setenforce 0` first (in adbd's u:r:su:s0 context after `adb root`), because on
-	// KOKONI EC1's Android 5.1 `su -c` runs as u:r:init:s0 which SELinux denies from calling setenforce.
-	for i := 0; i < 3; i++ {
-		enfOut, _ := runADBTarget(ctx, adbBin, target, 5*time.Second, "shell",
-			"setenforce 0 2>/dev/null || true; su -c 'setenforce 0' 2>/dev/null || true; getenforce 2>/dev/null || true")
-		lowerEnf := strings.ToLower(enfOut)
-		if strings.Contains(lowerEnf, "permissive") || strings.Contains(lowerEnf, "disabled") {
-			break
-		}
-		_ = sleepWithContext(ctx, 500*time.Millisecond)
-	}
+	ensureADBRootAndPermissive(ctx, adbBin, target, isWifi)
 
 	// 5. Check whether server binaries need to be installed or updated on the printer.
 	needsDeploy := opts.ForceReinstall
@@ -634,6 +664,8 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, opts connec
 	}
 
 	// 7. Wait up to 60 seconds for agent=="running", printer=="ready", uart_connected==true.
+	// If the printer was still finishing Android boot and reset adbd (dropping port-forward or agent),
+	// automatically re-apply root/SELinux, restart the launcher, and restore port forwarding.
 	for i := 1; i <= 60; i++ {
 		if ctx.Err() != nil {
 			return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
@@ -652,6 +684,21 @@ func (a *App) runConnectSequence(ctx context.Context, cfg AppConfig, opts connec
 			a.emitSetupProgress("done", msg, "")
 			return SetupResult{Success: true, Message: msg, APIBase: apiBase}
 		}
+
+		if serr != nil && i%6 == 0 && i < 55 {
+			fwdOut, _ := runADBTarget(ctx, adbBin, target, 4*time.Second, "forward", "--list")
+			stOut, _ := runADBTarget(ctx, adbBin, target, 4*time.Second, "shell", fmt.Sprintf("su -c '%s status'", cfg.LauncherPath))
+			if !strings.Contains(fwdOut, localSpec) || strings.Contains(stOut, "stopped") {
+				a.emitSetupProgress("wait", fmt.Sprintf("Recovering agent & port forward after printer boot... (%d/60)", i), "")
+				if isWifi {
+					_, _ = runADBGlobal(ctx, adbBin, 4*time.Second, "connect", target)
+				}
+				ensureADBRootAndPermissive(ctx, adbBin, target, isWifi)
+				_, _ = runADBTarget(ctx, adbBin, target, 12*time.Second, "shell", startCmd)
+				_, _ = runADBTarget(ctx, adbBin, target, 5*time.Second, "forward", localSpec, remoteSpec)
+			}
+		}
+
 		a.emitSetupProgress("wait", fmt.Sprintf("Waiting for printer ready... (%d/60)", i), "")
 		if err := sleepWithContext(ctx, time.Second); err != nil {
 			return SetupResult{Cancelled: true, Message: "Connection setup cancelled.", APIBase: apiBase}
