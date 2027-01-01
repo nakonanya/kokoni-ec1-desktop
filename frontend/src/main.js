@@ -908,6 +908,8 @@ function updateFilamentButtons() {
       state.textContent = 'Filament controls disabled while job is active.';
     } else if (filamentHot) {
       state.textContent = 'Hot: extrusion controls enabled.';
+    } else if (currentNozzleTemp !== null && currentNozzleTemp >= 50) {
+      state.textContent = 'Cooling (extrusion locked below 170°C): heat to 200°C first.';
     } else {
       state.textContent = 'Cold: heat first before extrude/retract.';
     }

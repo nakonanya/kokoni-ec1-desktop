@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 )
 
-const embeddedServerVersion = "v0.2.1"
+const embeddedServerVersion = "v0.2.2"
 
 //go:embed embedded/kokoni_web.gz embedded/kokoni_launcher.gz
 var embeddedServerFS embed.FS
