@@ -1,183 +1,189 @@
+[English](README.md) | [日本語](README.ja.md)
+
 # kokoni-ec1-desktop
 
-<img width="2160" height="1440" alt="sukusyo" src="https://github.com/user-attachments/assets/a3ff8e84-37cf-4d8f-84c6-495479e640a4" />
+<img width="2160" height="1440" alt="kokoni-ec1-desktop GUI screenshot" src="https://github.com/user-attachments/assets/a3ff8e84-37cf-4d8f-84c6-495479e640a4" />
 
-KOKONI EC1 3DプリンターをPCから操作するためのデスクトップGUIアプリケーションです。
-本アプリにはプリンター実機（Android基板）上で動作するHTTP制御エージェント（[`kokoni-ec1-server`](https://github.com/nakonanya/kokoni-ec1-server)）が内蔵されており、このデスクトップアプリ単体で実機へのサーバー自動導入・更新から日常の造形操作まで一括で完結します。
+A desktop GUI application for controlling the **KOKONI EC1** 3D printer locally from your PC.
+This application bundles the on-printer HTTP control agent ([`kokoni-ec1-server`](https://github.com/nakonanya/kokoni-ec1-server)), which runs directly on the printer's Android board. Everything from automatic server installation and updates on the printer to everyday printing operations can be completed from this single desktop app—no cloud app required.
 
-PC側から `.gcode` のアップロード・印刷開始を行った後は、必要であればPCを切断してもプリンター単体で印刷が継続され、後から再接続して進捗の監視や一時停止・ライト操作を行うことも可能です。
+After uploading a `.gcode` file and starting a print from your PC, you can disconnect your PC if needed and the printer will continue printing autonomously. You can reconnect later to monitor progress, pause/resume, or control the chamber light.
 
-## ダウンロードと導入（ビルド済みバイナリ）
+## Download & Installation (Prebuilt Binaries)
 
-ソースからビルドしなくても、GitHub の **Releases** ページから各OS向けの実行ファイルをダウンロードしてすぐに利用できます。
+You can download prebuilt executables for your OS directly from the GitHub [**Releases**](https://github.com/nakonanya/kokoni-ec1-desktop/releases) page without building from source.
 
-### Windows の場合
-1. Releases から `kokoni-ec1-desktop.exe` をダウンロードし、任意のフォルダに配置します。
-2. ADB を用意します（以下のいずれか）：
-   - PowerShell で `winget install Google.PlatformTools` を実行する
-   - または環境変数を変更したくない場合は、[Android SDK Platform-Tools (公式ZIP)](https://developer.android.com/tools/releases/platform-tools) を解凍し、`kokoni-ec1-desktop.exe` と同じフォルダ内に `platform-tools` フォルダごと置く（自動認識されます）
-3. `kokoni-ec1-desktop.exe` を起動します。
-   - ※初回起動時に「WindowsによってPCが保護されました」と表示された場合は、**「詳細情報」→「実行」** をクリックしてください。
+### Windows
+1. Download `kokoni-ec1-desktop.exe` from Releases and place it in any folder.
+2. Prepare **ADB** using either of the following methods:
+   - Run `winget install Google.PlatformTools` in PowerShell
+   - Or, if you prefer not to modify your system `PATH`, download and extract the [Android SDK Platform-Tools (official ZIP)](https://developer.android.com/tools/releases/platform-tools) and place the extracted `platform-tools` folder in the same directory as `kokoni-ec1-desktop.exe` (it will be detected automatically).
+3. Launch `kokoni-ec1-desktop.exe`.
+   - *Note:* If Windows SmartScreen displays "Windows protected your PC" on first launch, click **More info** → **Run anyway**.
 
-### Linux / WSL (Ubuntu 24.04 等) の場合
-1. 実行に必要なランタイムパッケージと ADB を導入します：
+### Linux / WSL (Ubuntu 24.04, etc.)
+1. Install the required runtime packages and ADB:
    ```bash
    sudo apt update
    sudo apt install -y android-tools-adb libgtk-3-0t64 libwebkit2gtk-4.1-0
    ```
-   （※Ubuntu 22.04 以前などで `libwebkit2gtk-4.1-0` がない場合は、後述の手順でソースからビルドしてください）
-2. Releases から Linux バイナリをダウンロードし、実行権限を付与して起動します：
+   *(If `libwebkit2gtk-4.1-0` is not available on your distribution, such as Ubuntu 22.04 or earlier, please build from source using the instructions below.)*
+2. Download the Linux binary from Releases, grant execute permission, and run it:
    ```bash
    chmod +x kokoni-ec1-desktop
    ./kokoni-ec1-desktop
    ```
 
-## 前提条件
+## Prerequisites
 
-以下の条件を満たしている必要があります。
+The following requirements must be met:
 
-1. KOKONI EC1 実機に対して ADB 接続（Wi-Fi または USB）が可能な状態であること（※実機側への `kokoni_web` / `kokoni_launcher` の設置は本アプリが初回接続時に自動で行います）
-2. PC側に `adb` (Android SDK Platform Tools) があること
+1. ADB access (over Wi-Fi or USB) to your KOKONI EC1 printer *(the app automatically deploys `kokoni_web` and `kokoni_launcher` to the printer on first connection)*.
+2. `adb` (Android SDK Platform-Tools) available on your PC.
 
-また、G-codeは [`kokoni-ec1-server` リポジトリの `configs/`](https://github.com/nakonanya/kokoni-ec1-server/tree/main/configs) に記載のプロファイルを用いて Ultimaker Cura でスライスすることを前提としています。
+G-code files are expected to be sliced with **Ultimaker Cura** using the profiles provided in [`kokoni-ec1-server`'s `configs/` directory](https://github.com/nakonanya/kokoni-ec1-server/tree/main/configs).
 
-### 起動と初期設定
+### Getting Started & Initial Setup
 
-アプリ本体（`kokoni-ec1-desktop` / `kokoni-ec1-desktop.exe`）をそのまま起動するだけで、GUI上からサーバー導入・接続準備まで一括で行えます。
+Simply launch the application (`kokoni-ec1-desktop` / `kokoni-ec1-desktop.exe`) to perform server deployment and connection setup directly from the GUI.
 
-1. 初回起動時、画面上部の **Printer Connection** パネルにプリンターのIPアドレス（例: `192.168.1.50` または `192.168.1.50:5555`。`:5555` は省略しても自動補完されます）を入力し、**Connect & Prepare** をクリックします。
-   - **USBケーブルで直接接続して使う場合**は、入力欄を**空欄**のまま **Connect & Prepare** をクリックしてください。
-2. アプリがバックグラウンドで以下の処理を自動実行します：
-   - **Wi-Fi / USB ADB接続の確立** (`adb connect <IP>:5555`)
-   - **稼働中エージェントへの非破壊再接続チェック**（造形中にPCを再接続した場合など、エージェント再起動やログ消去を行わずそのまま再接続）
-   - **実機側サーバーの自動インストール／自動更新**（未導入または旧バージョンの場合、純正クラウドアプリ `com.dq.printer` の競合無効化と内蔵 `kokoni_web` / `kokoni_launcher` の `/system/bin/` への設置を自動実行）
-   - **未起動時のエージェント初期化・起動** (`adb root`, `kokoni_launcher start`)
-   - **ポート転送の設定** (`adb forward tcp:18080 tcp:8080`)
-   - **プリンター準備完了待機** (`/api/status` が `ready` になるまで待機・失敗時は診断ログを表示)
-3. 設定はOS標準の設定ディレクトリに保存され、次回以降はアプリを開くだけで自動的に接続・準備が実行されます。
-   - Linux / WSL: `~/.config/kokoni-ec1-desktop/config.json`
-   - Windows: `%AppData%\kokoni-ec1-desktop\config.json`
+1. On first launch, enter your printer's IP address in the **Printer Connection** panel at the top (e.g., `192.168.1.50` or `192.168.1.50:5555`; `:5555` is automatically appended if omitted) and click **Connect & Prepare**.
+   - **If connecting directly via a USB cable**, leave the input field **blank** and click **Connect & Prepare**.
+2. The app automatically performs the following steps in the background:
+   - **Establish Wi-Fi / USB ADB connection** (`adb connect <IP>:5555`)
+   - **Non-destructive reconnect check for an active agent** (reconnecting mid-print will not restart the agent or clear logs)
+   - **Automatic printer-side server install/update** (if missing or outdated, disables the conflicting stock cloud app `com.dq.printer` and deploys the bundled `kokoni_web` / `kokoni_launcher` binaries to `/system/bin/`)
+   - **Initialize and start the agent if not running** (`adb root`, `kokoni_launcher start`)
+   - **Configure port forwarding** (`adb forward tcp:18080 tcp:8080`)
+   - **Wait until the printer is ready** (waits for `/api/status` to return `ready`; displays diagnostic logs on failure)
+3. Settings are saved to your OS's standard configuration directory, so subsequent launches will connect and prepare automatically:
+   - **Linux / WSL:** `~/.config/kokoni-ec1-desktop/config.json`
+   - **Windows:** `%AppData%\kokoni-ec1-desktop\config.json`
 
-#### よくある設定の確認・トラブルシューティング
+#### Configuration & Troubleshooting
 
-- **プリンターのIPアドレスが分からない場合**:
-  - ご自宅のWi-Fiルーターの管理画面（接続端末一覧）から確認するか、プリンターをPCにUSB接続した状態で `adb shell ip -4 addr show wlan0` を実行すると確認できます。
-  - ルーター側でプリンターのIPアドレスを固定（DHCP固定割当）しておくと、プリンターやルーターの再起動後もIPが変わらず快適です。
-- **後からIPアドレスやG-codeの保存先フォルダを変更したい場合**:
-  - 画面右上の **Settings** ボタン（または画面下部の `Diagnostics & Configuration` → `Connection & Environment Settings`）を開き、値を書き換えて **Save & Connect**（または **Save Settings**）を押してください。
-- **ADB接続が `offline` や `already connected` で止まる場合（ADBの多重接続競合）**:
-  - プリンター側（Android 5.1 の `adbd`）は、**同時に1つのADBサーバーとしかWi-Fi接続（`:5555`）を維持できません**。
-  - 同一PC内の **Windows側（`adb.exe`）と WSL側（Ubuntuの `adb`）の両方**、または複数のPCから同時に接続していると競合して `offline` になります。使わない側の環境で `adb disconnect` または `adb kill-server` を実行して接続を手放してください。
-  - ローカルのADBデーモン自体が不安定になった場合も、一度ターミナル（またはPowerShell）で `adb kill-server` を実行すると解消します。
-- **プリンター再起動後に繋がらなくなった場合**:
-  - `no response` と表示される場合：DHCPによってプリンターのIPアドレスが変わっていないか、PCが同じWi-Fiネットワークに接続されているか確認してください。
-  - `connection refused` と表示される場合：プリンター側でWi-Fi ADB（ポート5555）が閉じているため、USB接続で一度 `adb tcpip 5555` を実行してください。
-- **Windows等で `adb command not found` と表示される場合（環境変数の変更不要）**:
-  - [Android SDK Platform-Tools (公式ZIP)](https://developer.android.com/tools/releases/platform-tools) をダウンロードして解凍し、以下のいずれかを行えばシステム環境変数（PATH）を汚さずにそのまま動作します：
-    1. `kokoni-ec1-desktop.exe` と同じフォルダ内に解凍した `platform-tools` フォルダをそのまま置く（自動認識されます）
-    2. アプリ右上の **Settings** → `ADB Executable Path` の **Browse** ボタンから、解凍先の `adb.exe` を直接選択して保存する
+- **Finding the printer's IP address**:
+  - Check the connected devices list in your Wi-Fi router's admin panel, or connect the printer via USB and run `adb shell ip -4 addr show wlan0`.
+  - Assigning a static IP (DHCP reservation) to the printer on your router is recommended so the IP does not change after printer or router reboots.
+- **Changing the IP address or G-code folder later**:
+  - Click the **Settings** button in the top-right corner (or open `Diagnostics & Configuration` → `Connection & Environment Settings` at the bottom), update the values, and click **Save & Connect** (or **Save Settings**).
+- **ADB stuck on `offline` or `already connected` (multiple ADB connection conflict)**:
+  - The printer's Android 5.1 `adbd` can **only maintain one Wi-Fi ADB connection (`:5555`) at a time**.
+  - Connecting simultaneously from **both Windows (`adb.exe`) and WSL (Ubuntu `adb`)** on the same PC, or from multiple PCs, causes conflicts and puts the device in an `offline` state. Run `adb disconnect` or `adb kill-server` on the unused environment to release the connection.
+  - If your local ADB daemon becomes unstable, running `adb kill-server` in a terminal (or PowerShell) will usually resolve it.
+- **Unable to reconnect after rebooting the printer**:
+  - If you see `no response`: Check whether DHCP assigned a different IP address to the printer and ensure your PC is on the same Wi-Fi network.
+  - If you see `connection refused`: Wi-Fi ADB (port 5555) is closed on the printer. Connect via USB and run `adb tcpip 5555` once.
+- **`adb command not found` on Windows (without modifying `PATH`)**:
+  - Download and extract the [Android SDK Platform-Tools (official ZIP)](https://developer.android.com/tools/releases/platform-tools), then do either of the following to run without altering your system `PATH`:
+    1. Place the extracted `platform-tools` folder in the same directory as `kokoni-ec1-desktop.exe` (auto-detected).
+    2. Click **Settings** in the top-right corner → click **Browse** next to `ADB Executable Path`, select the extracted `adb.exe`, and save.
 
-## 主な機能
+## Key Features
 
-- **Built-in Server Auto-Deploy**: `kokoni-ec1-server` を内蔵し、実機への初回インストール・バージョン更新・手動再インストールをGUIのみで完結
-- **Print Task**: 造形開始・一時停止・再開・キャンセル、進捗率・実行行数・推定時間・レイヤー数の表示
-- **G-code File**: `.gcode` ファイルのドラッグ＆ドロップ選択、参照フォルダ記憶／固定フォルダ設定、ストリーミングアップロード
-- **Extruder & Filament**: 実機ノズル温度のリアルタイム表示連携、加熱 (200℃)・冷却、340mm ロード／アンロード、±20mm 微調整（造形中・冷間時の誤操作防止ロック付き）
-- **Bed Leveling**: 原点復帰 (`G28`)、実機ベッド配置に対応した2Dパッドでの四隅・中央移動
-- **Device & Lighting**: ADB自動接続・再接続、UART初期化、造形中も安全な庫内ライト ON/OFF
-- **Agent Log**: エージェントログの自動テール表示（スクロール位置保持対応）
-- **Color Universal Design (CUD)**: 色覚特性や照明環境を問わず視認しやすいライトテーマ配色・形状／線種併用インジケーター
+- **Built-in Server Auto-Deploy**: Bundles `kokoni-ec1-server` for initial installation, version updates, and manual reinstallation entirely through the GUI.
+- **Print Task**: Start, pause, resume, and cancel prints with progress percentage, executed line count, estimated time, and layer readout.
+- **G-code File**: Drag-and-drop `.gcode` selection, remembered/pinned directory support, and streaming uploads.
+- **Extruder & Filament**: Real-time nozzle temperature monitoring, preheat (200 °C) / cooldown, 340 mm load/unload, and ±20 mm micro-adjustments (with safety locks during printing or cold extrusion).
+- **Bed Leveling**: Home (`G28`) and a 2D pad mapped to the physical bed layout for moving to all four corners and the center.
+- **Device & Lighting**: Automatic ADB connection/reconnection, UART initialization, and safe chamber light ON/OFF control even during printing.
+- **Agent Log**: Auto-tailing agent log viewer with scroll-position preservation.
+- **Color Universal Design (CUD)**: High-visibility light theme with combined color and shape/line-style status indicators.
 
-## アンインストール（公式アプリ環境への復元手順）
+## Uninstallation (Restoring the Official KOKONI App)
 
-プリンター本体から本ツールの制御サーバーを削除し、純正の KOKONI 公式スマホアプリ（`com.dq.printer`）が使える初期状態に戻す場合は、本デスクトップアプリを終了したうえで以下の手順を実行してください。
+To remove this tool's control server from the printer and restore the stock KOKONI smartphone app (`com.dq.printer`), close this desktop app and follow the steps below.
 
-### 1. プリンター実機側の復元
-PCのターミナル（Windows の場合は PowerShell またはコマンドプロンプト）から ADB で以下を実行します。
-（※ PATH を通さず `platform-tools` フォルダを置いている場合は、そのフォルダ内で開き、PowerShell では `adb` を `.\adb` に読み替えて実行してください）
+### 1. Restore the Printer
+Run the following ADB commands from your PC's terminal (PowerShell or Command Prompt on Windows).
+*(If you placed the `platform-tools` folder locally without adding it to `PATH`, open your terminal inside that folder, and replace `adb` with `.\adb` if using PowerShell.)*
 
 ```bash
-# Wi-Fi接続の場合（USBケーブルで直接接続している場合は不要）
-adb connect <プリンターのIPアドレス>:5555
+# For Wi-Fi connection (skip if connected directly via USB cable)
+adb connect <PRINTER_IP>:5555
 
-# 1. エージェントの停止
+# 1. Stop the agent
 adb shell "su -c 'setenforce 0 2>/dev/null || true; /system/bin/kokoni_launcher stop 2>/dev/null || pkill kokoni_web 2>/dev/null || true'"
 
-# 2. /system/bin に導入したサーバーバイナリの削除
+# 2. Remove the server binaries installed in /system/bin
 adb shell "su -c '(mount -o rw,remount /system 2>/dev/null || mount -o rw,remount /system /system) && rm -f /system/bin/kokoni_web /system/bin/kokoni_launcher && (mount -o ro,remount /system 2>/dev/null || mount -o ro,remount /system /system || true)'"
 
-# 3. 作業ディレクトリ（アップロード済みG-code・ログ等）の削除
+# 3. Remove working directories (uploaded G-code, logs, etc.)
 adb shell "su -c 'rm -rf /data/local/kokoni_agent /data/local/tmp/kokoni_web /data/local/tmp/kokoni_launcher'"
 
-# 4. 無効化していた公式アプリの再有効化とディスク同期
+# 4. Re-enable the official app and sync storage
 adb shell "su -c 'pm enable com.dq.printer && sync'"
 ```
 
-上記コマンドの実行後、**プリンター本体の電源を落とし、電源プラグ（およびUSB接続している場合はUSBケーブル）を抜いた状態で電源ボタンをオン・オフして放電させてから、再度電源を入れて起動**してください。
-起動が完了すると、制御基板・モーター基板ともにリセットされた状態で純正の `com.dq.printer` が通常どおり自動起動し、公式アプリから利用できるようになります。
+After running the commands above, **turn off the printer, unplug the power cord (and USB cable, if connected), toggle the power button on and off to discharge residual power, then plug it back in and power it on**.
+Once booted, both the control board and motor board will be reset, and the official `com.dq.printer` app will launch automatically as normal.
 
-### 2. PC側の削除
-インストーラー等は使用していないため、以下のファイルを削除するだけで完了します。
-- ダウンロードした実行ファイル（`kokoni-ec1-desktop.exe` / `kokoni-ec1-desktop`）
-- 設定ファイル保存フォルダ：
-  - Windows: `%AppData%\kokoni-ec1-desktop`
-  - Linux / WSL: `~/.config/kokoni-ec1-desktop`
+### 2. Remove Files from Your PC
+Since no installer is used, simply delete the following:
+- The downloaded executable (`kokoni-ec1-desktop.exe` / `kokoni-ec1-desktop`)
+- The configuration folder:
+  - **Windows:** `%AppData%\kokoni-ec1-desktop`
+  - **Linux / WSL:** `~/.config/kokoni-ec1-desktop`
 
-## 開発・ビルド環境
+## Development & Building
 
-Linux(WSL含む)およびWindowsに対応しています。
+Supports Linux (including WSL) and Windows.
 
-### 必須要件
+### Requirements
 - Go 1.23.0
 - Node.js / npm
 - Wails CLI v2.12.0
-- ADB (Android SDK Platform Tools)
-- (Linuxのみ) GTK / WebKitGTK 開発用パッケージ
-- (Windowsのみ) WebView2 Runtime
+- ADB (Android SDK Platform-Tools)
+- *(Linux only)* GTK / WebKitGTK development packages
+- *(Windows only)* WebView2 Runtime
 
-### Linux / WSL での環境構築 (Ubuntuの例)
+### Setup on Linux / WSL (Ubuntu example)
 ```bash
 sudo apt update
 sudo apt install -y build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.0-dev nodejs npm android-tools-adb
-# Ubuntu 24.04などでは libwebkit2gtk-4.1-dev を使用
+# Use libwebkit2gtk-4.1-dev on Ubuntu 24.04+
 ```
 
-Wails CLIのインストールとフロントエンド依存関係の解決:
+Install Wails CLI and frontend dependencies:
 ```bash
-go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+go install [github.com/wailsapp/wails/v2/cmd/wails@v2.12.0](https://github.com/wailsapp/wails/v2/cmd/wails@v2.12.0)
 cd frontend
 npm install
 ```
 
-### Windows での環境構築
+### Setup on Windows
 ```powershell
 winget install GoLang.Go
 winget install OpenJS.NodeJS.LTS
 winget install Google.PlatformTools
-go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+go install [github.com/wailsapp/wails/v2/cmd/wails@v2.12.0](https://github.com/wailsapp/wails/v2/cmd/wails@v2.12.0)
 ```
 
-## ビルド・起動
+## Build & Run
 
 ### Linux / WSL
 ```bash
-# 開発モード
-wails dev # (Ubuntu 24.04では wails dev -tags webkit2_41)
+# Development mode
+wails dev # (On Ubuntu 24.04+, use: wails dev -tags webkit2_41)
 
-# Linux向けビルド
-wails build # (Ubuntu 24.04では wails build -tags webkit2_41)
+# Build for Linux
+wails build # (On Ubuntu 24.04+, use: wails build -tags webkit2_41)
 ./build/bin/kokoni-ec1-desktop
 
-# WSL / Linux 上から Windows 向け (.exe) をクロスビルドする場合（Windows側への開発ツール導入不要）
+# Cross-build for Windows (.exe) from WSL / Linux (no Windows dev tools required)
 wails build -platform windows/amd64
 ```
 
 ### Windows
 ```powershell
-# 開発モード
+# Development mode
 wails dev
 
-# ビルド
+# Build
 wails build
 .\build\bin\kokoni-ec1-desktop.exe
 ```
+
+## Feedback & Support
+
+Issues and pull requests are welcome in English or Japanese.
