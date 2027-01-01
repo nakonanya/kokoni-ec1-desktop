@@ -109,11 +109,9 @@ jobs:
             throw "build/windows/icon.ico is missing"
           }
           wails build
-          if (-not (Test-Path "build/bin/kokoni-ec1-desktop.exe")) {
-            throw "build/bin/kokoni-ec1-desktop.exe was not produced"
-          }
-          $ver = (Get-Item "build/bin/kokoni-ec1-desktop.exe").VersionInfo
-          Write-Host "Built ProductName=$($ver.ProductName) FileVersion=$($ver.FileVersion)"
+          $exe = Get-Item "build/bin/kokoni-ec1-desktop.exe" -ErrorAction Stop
+          $ver = $exe.VersionInfo
+          Write-Host "Built $($exe.Name) ($($exe.Length) bytes) ProductName=$($ver.ProductName) FileVersion=$($ver.FileVersion)"
           if ([string]::IsNullOrWhiteSpace($ver.ProductName)) {
             throw "Windows PE resources (.syso / icon / version info) were not embedded into .exe"
           }
